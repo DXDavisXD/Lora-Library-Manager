@@ -107,7 +107,9 @@ def cmd_init(args) -> int:
 
 def cmd_serve(args) -> int:
     from atlas import server
-    server.serve(port=args.port, open_browser=not args.no_browser)
+    server.serve(port=args.port, open_browser=not args.no_browser,
+                 start_forge=not getattr(args, "no_forge", False),
+                 keep_running=getattr(args, "keep_running", False))
     return 0
 
 
@@ -404,6 +406,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("serve", help="start the web UI")
     p.add_argument("--port", type=int, default=None)
     p.add_argument("--no-browser", action="store_true")
+    p.add_argument("--no-forge", action="store_true",
+                   help="don't start Forge this time (see forge_autostart)")
+    p.add_argument("--keep-running", action="store_true",
+                   help="keep running after the browser is closed (see exit_with_browser)")
     p.set_defaults(func=cmd_serve)
 
     p = sub.add_parser("scan", help="reconcile the database with the filesystem")

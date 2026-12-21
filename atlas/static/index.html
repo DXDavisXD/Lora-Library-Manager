@@ -80,6 +80,25 @@
 
   <nav class="topbar-actions">
     <button type="button" class="btn" id="nav-gallery" aria-pressed="true">Gallery</button>
+    <!-- Generate's pages, as in Forge's tabs, plus PNG Info: one menu. -->
+    <div class="nav-menu" id="nav-gen-menu">
+      <button type="button" class="btn" id="nav-generate" aria-pressed="false"
+              aria-haspopup="menu" aria-expanded="false" aria-controls="nav-gen-list">
+        <span id="nav-gen-label">Generate</span>
+        <svg class="nav-caret" viewBox="0 0 24 24" width="12" height="12" aria-hidden="true">
+          <path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <div class="nav-menu-list" id="nav-gen-list" role="menu" aria-label="Generate" hidden>
+        <button type="button" role="menuitemradio" class="gen-only" data-gen="txt2img">
+          <b>Text to image</b><span>A new picture from a prompt</span></button>
+        <button type="button" role="menuitemradio" class="gen-only" data-gen="img2img">
+          <b>Image to image</b><span>Redraw, sketch, inpaint or extend a picture</span></button>
+        <button type="button" role="menuitemradio" class="gen-only" data-gen="extras">
+          <b>Extras</b><span>Upscale and restore faces</span></button>
+        <button type="button" role="menuitemradio" data-gen="pnginfo">
+          <b>PNG Info</b><span>Read the settings saved in a picture</span></button>
+      </div>
+    </div>
     <button type="button" class="btn" id="nav-manage" aria-pressed="false">Manage</button>
     <!-- Surface is independent of theme: dark/light decides the palette, this
          decides whether panels are painted or translucent. Solid is the
@@ -109,6 +128,15 @@
   <div class="status-bar" id="status-bar"><div class="status-fill" id="status-fill"></div></div>
   <span class="status-meta" id="status-meta"></span>
   <button type="button" class="btn tiny" id="status-cancel" hidden>Cancel</button>
+  <!-- Forge's own state, kept separate from Atlas's jobs: it takes a minute or
+       two to start, and "is it ready yet?" should never need a page switch.
+       Click to open Generate. -->
+  <button type="button" class="status-forge" id="status-forge" hidden
+          title="Forge: the image generator. Click to open Generate.">
+    <span class="status-dot" id="status-forge-dot"></span>
+    <span class="status-forge-text" id="status-forge-text">Forge</span>
+    <span class="status-forge-bar" id="status-forge-bar" hidden><span></span></span>
+  </button>
   <!-- Clear filters lives here rather than in a row of its own. The count it
        used to sit beside is shown by the brand, which already had it. -->
 </div>
@@ -262,6 +290,266 @@
       </div>
     </div>
   </section>
+  <!-- Generate --------------------------------------------------------------
+       Atlas does not run a model. Forge does, with --api, and this page is a
+       client for it - with the library on hand, so LoRAs come with their
+       triggers and weights instead of being typed from memory. -->
+  <section class="content" id="view-generate" hidden>
+    <div class="gen-layout">
+      <div class="gen-form">
+        <article class="panel gen-conn" id="gen-conn">
+          <div class="gen-conn-row">
+            <span class="status-dot" id="gen-dot"></span>
+            <span class="gen-conn-text" id="gen-conn-text">Checking Forge&hellip;</span>
+            <button type="button" class="btn tiny" id="gen-launch" hidden>Start Forge</button>
+            <button type="button" class="btn tiny ghost" id="gen-stop" hidden
+                    title="Stop Forge and free the graphics card's memory">Stop</button>
+            <button type="button" class="btn tiny ghost" id="gen-retry">Check again</button>
+            <button type="button" class="btn tiny ghost" id="gen-conn-toggle" aria-expanded="false">Connection</button>
+          </div>
+          <div class="gen-conn-settings" id="gen-conn-settings" hidden>
+            <div class="gen-field"><span>Engine</span><div id="gen-engine"></div></div>
+            <p class="muted small" id="gen-engine-note"></p>
+            <label class="gen-field"><span>Forge address</span>
+              <input type="text" id="gen-set-url" spellcheck="false" placeholder="http://127.0.0.1:7860"></label>
+            <label class="gen-field"><span>Forge folder <em class="muted">(empty = found above your library)</em></span>
+              <input type="text" id="gen-set-dir" spellcheck="false" placeholder="E:\SD\webui-forge"></label>
+            <label class="gen-field"><span>Extra launch options <em class="muted">(e.g. --cuda-malloc)</em></span>
+              <input type="text" id="gen-set-args" spellcheck="false"></label>
+            <label class="check"><input type="checkbox" id="gen-set-auto"> Start Forge when Atlas starts</label>
+            <p class="muted small" id="gen-out-dir"></p>
+            <div class="row">
+              <button type="button" class="btn tiny primary" id="gen-set-save">Save</button>
+            </div>
+          </div>
+        </article>
+
+        <article class="panel not-ex">
+          <div class="gen-label-row">
+            <label for="gen-prompt">Prompt</label>
+            <span class="muted small">Ctrl+Enter to generate</span>
+          </div>
+          <textarea id="gen-prompt" rows="5" spellcheck="false"
+                    placeholder="masterpiece, best quality, 1girl, solo, &hellip;"></textarea>
+          <div class="gen-label-row">
+            <span>LoRAs</span>
+            <div class="gen-lora-search" id="gen-lora-search">
+              <input type="search" id="gen-lora-q" placeholder="Add a LoRA from your library&hellip;"
+                     autocomplete="off" spellcheck="false">
+              <div class="gen-lora-results" id="gen-lora-results" hidden></div>
+            </div>
+          </div>
+          <div class="gen-loras" id="gen-loras"></div>
+          <label for="gen-negative">Negative prompt</label>
+          <textarea id="gen-negative" rows="3" spellcheck="false"
+                    placeholder="lowres, worst quality, bad anatomy, bad hands, &hellip;"></textarea>
+        </article>
+
+        <article class="panel gen-pic-panel" id="gen-pic-panel">
+          <div class="gen-tools i2i-only" id="gen-tools" role="group" aria-label="What to do with the picture">
+            <button type="button" class="btn tiny" data-tool="img2img">img2img</button>
+            <button type="button" class="btn tiny" data-tool="sketch">Sketch</button>
+            <button type="button" class="btn tiny" data-tool="inpaint">Inpaint</button>
+            <button type="button" class="btn tiny" data-tool="inpaint_sketch">Inpaint sketch</button>
+            <button type="button" class="btn tiny" data-tool="inpaint_upload">Inpaint upload</button>
+            <button type="button" class="btn tiny" data-tool="extend">Extend</button>
+          </div>
+          <p class="muted small gen-tool-note" id="gen-tool-note"></p>
+          <div class="gen-i2i">
+            <div class="gen-i2i-drop" id="gen-i2i-drop" tabindex="0" role="button"
+                 aria-label="Choose the starting picture">
+              <img id="gen-i2i-img" alt="" hidden>
+              <canvas id="gen-i2i-preview" hidden></canvas>
+              <span class="muted small" id="gen-i2i-hint">Drop a picture here or click to choose one.
+                You can also use &ldquo;Use as input&rdquo; on any result.</span>
+            </div>
+            <input type="file" id="gen-i2i-file" accept="image/png,image/jpeg,image/webp" hidden>
+            <div class="gen-i2i-side">
+              <button type="button" class="btn tiny primary" id="gen-i2i-edit" hidden>Paint on the picture</button>
+              <span class="muted small" id="gen-i2i-marks" hidden></span>
+              <div class="gen-i2i-drop gen-mask-drop" id="gen-mask-drop" tabindex="0" role="button"
+                   aria-label="Choose the mask" hidden>
+                <img id="gen-mask-img" alt="" hidden>
+                <span class="muted small" id="gen-mask-hint">Drop the mask here: white is redrawn, black is kept.</span>
+              </div>
+              <input type="file" id="gen-mask-file" accept="image/png,image/jpeg,image/webp" hidden>
+              <label class="gen-field i2i-only"><span>Denoising strength</span>
+                <input type="number" id="gen-i2i-denoise" min="0" max="1" step="0.05" value="0.55"></label>
+              <button type="button" class="btn tiny ghost" id="gen-i2i-clear">Clear picture</button>
+            </div>
+          </div>
+          <div class="gen-grid i2i-only" id="gen-resize-fields">
+            <label class="gen-field span-all"><span>Resize mode</span>
+              <select id="gen-resize-mode">
+                <option value="0">Just resize</option>
+                <option value="1">Crop and resize</option>
+                <option value="2">Resize and fill</option>
+                <option value="3">Just resize (latent upscale)</option>
+              </select></label>
+            <div class="gen-field span-all"><span>Output size</span>
+              <div class="gen-seg" id="gen-size-mode" role="group" aria-label="Output size">
+                <button type="button" class="btn tiny" data-v="by">Resize by</button>
+                <button type="button" class="btn tiny" data-v="to">Resize to</button>
+              </div></div>
+            <label class="gen-field" id="gen-resize-scale-field"><span>Scale</span>
+              <input type="number" id="gen-resize-scale" min="0.05" max="4" step="0.05" value="1"></label>
+            <p class="muted small" id="gen-resize-note"></p>
+          </div>
+          <div class="gen-grid i2i-only" id="gen-mask-fields" hidden>
+            <label class="gen-field"><span>Masked content</span>
+              <select id="gen-mask-fill">
+                <option value="1">Original</option>
+                <option value="0">Fill</option>
+                <option value="2">Latent noise</option>
+                <option value="3">Latent nothing</option>
+              </select></label>
+            <label class="gen-field"><span>Mask blur</span>
+              <input type="number" id="gen-mask-blur" min="0" max="64" value="4"></label>
+            <label class="gen-field"><span>Inpaint area</span>
+              <select id="gen-mask-area">
+                <option value="whole">Whole picture</option>
+                <option value="masked">Only masked</option>
+              </select></label>
+            <label class="gen-field" id="gen-mask-pad-field"><span>Only masked padding (px)</span>
+              <input type="number" id="gen-mask-pad" min="0" max="256" value="32"></label>
+            <label class="check span-all" id="gen-mask-invert-field">
+              <input type="checkbox" id="gen-mask-invert"> Inpaint not masked (redraw everything you did not mark)</label>
+            <p class="muted small span-all" id="gen-mask-note"></p>
+          </div>
+          <div class="gen-grid i2i-only" id="gen-extend-fields" hidden>
+            <label class="gen-field"><span>Left</span><input type="number" id="gen-ext-left" min="0" max="2048" step="8" value="0"></label>
+            <label class="gen-field"><span>Right</span><input type="number" id="gen-ext-right" min="0" max="2048" step="8" value="0"></label>
+            <label class="gen-field"><span>Top</span><input type="number" id="gen-ext-top" min="0" max="2048" step="8" value="0"></label>
+            <label class="gen-field"><span>Bottom</span><input type="number" id="gen-ext-bottom" min="0" max="2048" step="8" value="256"></label>
+            <div class="gen-presets span-all" id="gen-ext-presets"></div>
+            <p class="muted small span-all" id="gen-ext-size"></p>
+          </div>
+          <div class="gen-grid ex-only" id="gen-ex-fields">
+            <div class="gen-field span-all"><span>Resize</span>
+              <div class="gen-seg" id="gen-ex-mode" role="group" aria-label="Resize">
+                <button type="button" class="btn tiny" data-v="by">Scale by</button>
+                <button type="button" class="btn tiny" data-v="to">Scale to</button>
+              </div></div>
+            <label class="gen-field" id="gen-ex-by-field"><span>Scale by</span>
+              <input type="number" id="gen-up-scale" min="1" max="8" step="0.05" value="2"></label>
+            <label class="gen-field ex-to"><span>Width</span>
+              <input type="number" id="gen-ex-w" min="64" max="8192" step="8" value="2048"></label>
+            <label class="gen-field ex-to"><span>Height</span>
+              <input type="number" id="gen-ex-h" min="64" max="8192" step="8" value="2048"></label>
+            <label class="check span-all ex-to"><input type="checkbox" id="gen-ex-crop" checked> Crop to fit</label>
+            <p class="muted small span-all" id="gen-up-size"></p>
+            <div class="gen-field span-all"><span>Upscaler 1</span><div id="gen-up-upscaler"></div></div>
+            <div class="gen-field span-all"><span>Upscaler 2</span><div id="gen-up-upscaler2"></div></div>
+            <label class="gen-field"><span>Upscaler 2 visibility</span>
+              <input type="number" id="gen-ex-vis2" min="0" max="1" step="0.05" value="0.5"></label>
+            <span></span>
+            <label class="gen-field"><span>GFPGAN visibility</span>
+              <input type="number" id="gen-ex-gfpgan" min="0" max="1" step="0.05" value="0"></label>
+            <span></span>
+            <label class="gen-field"><span>CodeFormer visibility</span>
+              <input type="number" id="gen-ex-cf" min="0" max="1" step="0.05" value="0"></label>
+            <label class="gen-field"><span>CodeFormer weight <em class="muted">(0 = strongest)</em></span>
+              <input type="number" id="gen-ex-cfw" min="0" max="1" step="0.05" value="0"></label>
+            <label class="check span-all"><input type="checkbox" id="gen-ex-first"> Upscale before restoring faces</label>
+          </div>
+        </article>
+
+        <article class="panel not-ex">
+          <div class="gen-grid">
+            <div class="gen-field span-all"><span>Checkpoint</span><div id="gen-checkpoint"></div></div>
+            <div class="gen-field span-all" id="gen-modules-field" hidden>
+              <span>Text encoder &amp; VAE <em class="muted">(Anima needs both; SDXL has its own)</em></span>
+              <div class="gen-modules" id="gen-modules"></div>
+            </div>
+            <div class="gen-field"><span>Sampler</span><div id="gen-sampler"></div></div>
+            <div class="gen-field"><span>Schedule</span><div id="gen-scheduler"></div></div>
+            <label class="gen-field"><span>Steps</span><input type="number" id="gen-steps" min="1" max="150" value="28"></label>
+            <label class="gen-field"><span>CFG scale</span><input type="number" id="gen-cfg" min="1" max="30" step="0.5" value="5.5"></label>
+            <div class="gen-field span-all">
+              <div class="gen-size">
+                <label class="gen-field"><span>Width</span>
+                  <input type="number" id="gen-width" min="64" max="2048" step="8" value="832"></label>
+                <button type="button" class="btn icon" id="gen-swap" title="Swap width and height" aria-label="Swap width and height">
+                  <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><use href="#i-swap"></use></svg></button>
+                <label class="gen-field"><span>Height</span>
+                  <input type="number" id="gen-height" min="64" max="2048" step="8" value="1216"></label>
+              </div>
+              <div class="gen-presets" id="gen-presets" aria-label="Common SDXL sizes, width × height"></div>
+            </div>
+            <div class="gen-field span-all"><span>Seed</span>
+              <div class="gen-seed">
+                <input type="number" id="gen-seed" value="-1" min="-1" aria-label="Seed">
+                <button type="button" class="btn icon" id="gen-seed-random" title="Random seed (-1)" aria-label="Random seed">
+                  <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><use href="#i-dice"></use></svg></button>
+                <button type="button" class="btn icon" id="gen-seed-last" title="Reuse the last seed" aria-label="Reuse the last seed">
+                  <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><use href="#i-recycle"></use></svg></button>
+              </div>
+            </div>
+            <label class="gen-field"><span>Batch count</span><input type="number" id="gen-count" min="1" max="16" value="1"></label>
+            <label class="gen-field"><span>Batch size</span><input type="number" id="gen-size-n" min="1" max="8" value="1"></label>
+            <label class="gen-field"><span>Clip skip</span><input type="number" id="gen-clip" min="1" max="12" value="2"></label>
+          </div>
+          <label class="check gen-hires-toggle t2i-only" id="gen-hr-label"><input type="checkbox" id="gen-hr"> Hires. fix</label>
+          <div class="gen-grid t2i-only" id="gen-hr-fields" hidden>
+            <div class="gen-field span-all"><span>Upscaler</span><div id="gen-hr-upscaler"></div></div>
+            <label class="gen-field"><span>Upscale by</span><input type="number" id="gen-hr-scale" min="1" max="4" step="0.05" value="1.5"></label>
+            <label class="gen-field"><span>Denoising</span><input type="number" id="gen-hr-denoise" min="0" max="1" step="0.05" value="0.35"></label>
+            <label class="gen-field"><span>Hires steps</span><input type="number" id="gen-hr-steps" min="0" max="150" value="15"></label>
+            <p class="muted small span-all" id="gen-hr-size"></p>
+          </div>
+          <label class="check gen-hires-toggle" id="gen-ad-label" hidden
+                 title="Finds each face and redraws it at a higher resolution (ADetailer)">
+            <input type="checkbox" id="gen-ad"> Fix faces (ADetailer)</label>
+          <p class="muted small" id="gen-ad-missing" hidden>Install the ADetailer extension in Forge to fix faces.</p>
+          <div class="gen-grid" id="gen-ad-fields" hidden>
+            <div class="gen-field span-all"><span>Detector</span><div id="gen-ad-model"></div></div>
+            <label class="gen-field"><span>Denoising</span><input type="number" id="gen-ad-denoise" min="0" max="1" step="0.05" value="0.4"></label>
+            <label class="gen-field"><span>Confidence</span><input type="number" id="gen-ad-conf" min="0" max="1" step="0.05" value="0.3"></label>
+            <label class="gen-field span-all"><span>Face prompt <em class="muted">(empty = use the main prompt)</em></span>
+              <input type="text" id="gen-ad-prompt" spellcheck="false" placeholder="detailed eyes, light smile"></label>
+          </div>
+        </article>
+      </div>
+
+      <div class="gen-output">
+        <div class="gen-actions">
+          <button type="button" class="btn primary gen-go" id="gen-go">Generate</button>
+          <button type="button" class="btn" id="gen-interrupt" hidden>Interrupt</button>
+        </div>
+        <div class="gen-stage" id="gen-stage">
+          <p class="gen-placeholder muted" id="gen-placeholder">Your image appears here.</p>
+          <img id="gen-image" alt="" hidden>
+          <div class="gen-progress" id="gen-progress" hidden>
+            <div class="gen-progress-bar"><div class="gen-progress-fill" id="gen-progress-fill"></div></div>
+            <span id="gen-progress-text"></span>
+          </div>
+        </div>
+        <div class="gen-history-head">
+          <h3>Recent</h3>
+          <button type="button" class="btn tiny ghost" id="gen-open-folder">Open folder</button>
+        </div>
+        <div class="gen-history" id="gen-history"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- PNG Info -------------------------------------------------------------->
+  <section class="content" id="view-pnginfo" hidden>
+    <div class="pi-layout">
+      <div class="pi-drop" id="pi-drop" tabindex="0" role="button"
+           aria-label="Choose an image to read its generation settings">
+        <img id="pi-image" alt="" hidden>
+        <div class="pi-hint" id="pi-hint">
+          <strong>Drop an image here</strong>
+          <span class="muted">or click to choose one, or paste with Ctrl+V</span>
+        </div>
+        <input type="file" id="pi-file" accept="image/png,image/jpeg,image/webp" hidden>
+      </div>
+      <div class="pi-result" id="pi-result">
+        <p class="muted">The prompt, settings and LoRAs saved inside a picture show up here.</p>
+      </div>
+    </div>
+  </section>
 </main>
 
 <!-- Detail modal — wide, 3-column, everything visible without hunting -------->
@@ -316,6 +604,20 @@
     <rect x="0" y="0" width="24" height="24" rx="5.6" fill="currentColor"/>
     <rect x="3.4" y="5.4" width="14.9" height="5.5" rx="1.3" fill="#fff"/>
     <rect x="5.8" y="13.1" width="14.9" height="5.5" rx="1.3" fill="#fff" opacity=".58"/>
+  </symbol>
+  <symbol id="i-swap" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+          stroke-linecap="round" stroke-linejoin="round">
+    <path d="M7 4v16M3 8l4-4 4 4M17 20V4m-4 12 4 4 4-4"/>
+  </symbol>
+  <symbol id="i-dice" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+          stroke-linecap="round" stroke-linejoin="round">
+    <rect x="3" y="3" width="18" height="18" rx="3"/>
+    <circle cx="8.5" cy="8.5" r="1.2" fill="currentColor"/><circle cx="15.5" cy="15.5" r="1.2" fill="currentColor"/>
+    <circle cx="15.5" cy="8.5" r="1.2" fill="currentColor"/><circle cx="8.5" cy="15.5" r="1.2" fill="currentColor"/>
+  </symbol>
+  <symbol id="i-recycle" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+          stroke-linecap="round" stroke-linejoin="round">
+    <path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/>
   </symbol>
   <!-- Two overlapping panes: the surface toggle. -->
   <symbol id="i-glass" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"

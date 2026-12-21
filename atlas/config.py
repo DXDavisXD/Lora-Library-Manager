@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "LoRA Library Manager"
-VERSION = "3.0.0"
+VERSION = "3.1.0"
 
 MODEL_EXTENSIONS = {".safetensors", ".ckpt", ".pt", ".bin"}
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
@@ -50,6 +50,22 @@ DEFAULTS: dict[str, Any] = {
     "auto_scan_on_start": True,
     # Empty = <library>/.atlas/backups
     "backup_folder": "",
+    # "webui": gallery + generation through a WebUI (Forge, Neo, A1111), whose
+    # LoRA folder is the library. "gallery": a LoRA folder only. Asked at
+    # first run; empty = decided from whether a WebUI is found.
+    "mode": "",
+    # Generate (through a local Forge). Empty forge_dir = found above the
+    # library; empty generation_folder = <forge>/outputs, saved the way
+    # Forge's own page saves (txt2img-images/<date>/00012-<seed>.png).
+    "forge_url": "http://127.0.0.1:7860",
+    "forge_dir": "",
+    "forge_args": "",
+    # Start Forge (API only, hidden) whenever Atlas starts, unless it is
+    # already running. Atlas stops a Forge it started when it exits.
+    "forge_autostart": True,
+    # Quit Atlas (and the Forge it started) once every Atlas tab is closed.
+    "exit_with_browser": True,
+    "generation_folder": "",
 }
 
 # Keys that must never be serialised to a client, whatever their source.

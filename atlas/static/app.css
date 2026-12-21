@@ -410,7 +410,8 @@ textarea { resize: vertical; min-height: 70px; font-family: inherit; }
   border-right: 1px solid var(--border);
   overflow: hidden;
   display: flex; flex-direction: column;
-  transition: width var(--speed) ease, border-right-width var(--speed) ease;
+  transition: width var(--side-speed, .32s) cubic-bezier(.2, .8, .2, 1),
+              border-right-width var(--side-speed, .32s) ease;
 }
 /* Filters scroll here; the quick-action block below stays put. */
 .sidebar-scroll {
@@ -563,6 +564,7 @@ body.sidebar-collapsed .sidebar {
 .mark-tags   { color: #a5b4fc; }
 .mark-notes  { color: #fff; }
 .mark-trig   { color: #6ee7b7; }
+.mark-pics   { color: #93c5fd; }
 .mark-warn   { color: #1a1400; background: var(--warn); }
 
 .card-fav {
@@ -828,6 +830,23 @@ body.modal-open { overflow: hidden; }
 .dm-thumb img { width: 100%; height: 100%; object-fit: cover; object-position: top center; display: block; }
 .dm-thumb:hover { opacity: 1; }
 .dm-thumb.on { opacity: 1; border-color: var(--accent); }
+/* Your own pictures with this LoRA: slightly larger, always full opacity. */
+/* Your pictures: exactly one row of five square tiles, whatever the width. */
+.dm-pics { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; }
+.dm-pic {
+  position: relative; width: auto; height: 0; padding: 0 0 100%;
+  opacity: 1; cursor: zoom-in;
+}
+.dm-pic img { position: absolute; inset: 0; }
+.dm-pics-all { cursor: pointer; }
+.dm-pics-all img { filter: blur(2px) brightness(.45); transform: scale(1.1); }
+.dm-pics-all-label {
+  position: absolute; inset: 0;
+  display: flex; align-items: center; justify-content: center;
+  white-space: pre-line; text-align: center;
+  font-size: 11px; font-weight: 600; line-height: 1.25; color: #fff;
+}
+.dm-pic:hover { border-color: var(--accent); }
 
 /* A true fixed footer at the bottom of the left column — it does not scroll
    with the body, so the three buttons never move. */
@@ -1139,6 +1158,11 @@ body.modal-open { overflow: hidden; }
     border-right-width: 1px;
     transform: translateX(-100%);
   }
+  body[data-view="generate"] .sidebar,
+  body.sidebar-collapsed[data-view="generate"] .sidebar {
+    position: relative; inset: auto; z-index: auto; transform: none; box-shadow: none;
+    width: var(--gen-side-w);
+  }
 }
 
 /* The top bar loses room in stages, but never loses a control: below 1400px
@@ -1237,6 +1261,21 @@ body.modal-open { overflow: hidden; }
 :root[data-surface="glass"] .manage-scroll {
   padding-top: calc(var(--chrome-h, 92px) + 18px);
 }
+/* Generate's two columns scroll on their own, so each starts below the
+   chrome and scrolls up under it; PNG Info's drop zone does not scroll, so
+   the whole page starts below. */
+:root[data-surface="glass"] .gen-layout { padding-top: 0; }
+:root[data-surface="glass"] .gen-output { padding-top: calc(var(--chrome-h, 92px) + 18px); }
+:root[data-surface="glass"] .sidebar-gen .gen-form { padding-top: 18px; }
+/* Panels inside the sidebar or the output column scroll inside an already
+   blurred surface. Blurring each one again while it moves cost a repaint per
+   panel per frame (the stutter on scroll), for no visible difference. */
+:root[data-surface="glass"] .sidebar-gen .panel,
+:root[data-surface="glass"] .gen-output .panel {
+  -webkit-backdrop-filter: none; backdrop-filter: none;
+  background: var(--glass-control);
+}
+:root[data-surface="glass"] .pi-layout { padding-top: calc(var(--chrome-h, 92px) + 18px); }
 
 /* ---- cards: the language, without the blur ------------------------ */
 :root[data-surface="glass"] .card {
@@ -1454,7 +1493,7 @@ body.modal-open { overflow: hidden; }
 
 /* ---------- full-size preview, in page ---------- */
 .lightbox {
-  position: fixed; inset: 0; z-index: 60;
+  position: fixed; inset: 0; z-index: 59;
   display: flex; align-items: center; justify-content: center;
   padding: 32px;
   background: rgba(0, 0, 0, .82);
@@ -1463,12 +1502,157 @@ body.modal-open { overflow: hidden; }
   animation: lightbox-in .14s ease;
 }
 @keyframes lightbox-in { from { opacity: 0; } }
+.lightbox { padding: 32px 72px 140px; cursor: default; }
+.lb-stage {
+  width: 100%; height: 100%; overflow: hidden;
+  display: flex; align-items: center; justify-content: center;
+  cursor: zoom-out;
+}
 .lightbox img {
   max-width: 100%; max-height: 100%;
   border-radius: var(--radius-s);
   box-shadow: 0 24px 70px -20px rgba(0, 0, 0, .9);
-  cursor: default;
+  cursor: zoom-in;
+  transform-origin: center center;
+  transition: transform .12s ease;
+  user-select: none; -webkit-user-drag: none;
 }
+.lightbox img.zoomed { cursor: grab; border-radius: 0; }
+.lightbox img.dragging { cursor: grabbing; transition: none; }
+.lb-nav {
+  position: absolute; top: 50%; transform: translateY(-50%);
+  width: 46px; height: 64px; border-radius: 12px;
+  background: rgba(0, 0, 0, .5); color: #fff;
+  border: 1px solid rgba(255, 255, 255, .18);
+  font-size: 34px; line-height: 1; cursor: pointer;
+  -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px);
+}
+.lb-nav:hover { background: rgba(0, 0, 0, .8); }
+.lb-prev { left: 14px; }
+.lb-next { right: 14px; }
+.lightbox.single .lb-nav, .lightbox.single .lb-count { display: none; }
+.lb-bottom {
+  position: absolute; left: 0; right: 0; bottom: 18px;
+  display: flex; flex-direction: column; align-items: center; gap: 10px;
+}
+.lightbox.info-open .lb-bottom { right: 380px; }
+.lb-bar {
+  display: flex; align-items: center; gap: 6px;
+  padding: 6px 8px; border-radius: 999px;
+  background: rgba(0, 0, 0, .6);
+  border: 1px solid rgba(255, 255, 255, .18);
+  -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
+  color: #fff; font-size: 13px; white-space: nowrap;
+  /* With every action showing it can outgrow a small window: wrap, don't clip. */
+  max-width: calc(100% - 40px); flex-wrap: wrap; justify-content: center;
+}
+.lightbox.has-info .lb-bar { border-radius: 18px; }
+.lb-sep { width: 1px; height: 20px; background: rgba(255, 255, 255, .2); margin: 0 2px; }
+.lightbox:not(.has-info) .lb-sep { display: none; }
+.lb-count { padding: 0 8px; opacity: .8; font-variant-numeric: tabular-nums; }
+/* Filmstrip above the bar. Thumbnails are narrow slices; the current one
+   opens out to the picture's own shape. Padding of half the strip lets the
+   first and last pictures reach the middle too (see ::before). */
+.lb-strip {
+  align-self: stretch; height: 64px;
+  display: flex; align-items: center; gap: 3px;
+  overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
+}
+/* Half-strip spacers (not padding: a percentage padding is of the whole
+   window and pushed the strip under the info panel). */
+.lb-strip::before, .lb-strip::after { content: ""; flex: 0 0 50%; }
+.lb-strip::-webkit-scrollbar { display: none; }
+.lightbox.single .lb-strip { display: none; }
+.lightbox.single { padding-bottom: 96px; }
+.lb-film {
+  flex: 0 0 auto; width: 30px; height: 50px; padding: 0; overflow: hidden;
+  border: 0; border-radius: 4px; background: rgba(255, 255, 255, .06);
+  cursor: pointer; opacity: .6;
+  transition: width .22s ease, height .22s ease, opacity .22s ease, margin .22s ease;
+}
+.lb-film:hover { opacity: .9; }
+.lb-film img { width: 100%; height: 100%; object-fit: cover; object-position: center top; display: block; }
+.lb-film.on {
+  width: 42px; height: 62px; margin: 0 6px; opacity: 1;
+  box-shadow: 0 0 0 2px #fff;
+}
+.lb-btn {
+  min-width: 32px; height: 30px; padding: 0 10px; border-radius: 999px;
+  background: rgba(255, 255, 255, .08); color: #fff;
+  border: 1px solid rgba(255, 255, 255, .14);
+  font: inherit; cursor: pointer;
+}
+.lb-btn:hover:not(:disabled) { background: rgba(255, 255, 255, .2); }
+.lb-btn:disabled { opacity: .7; cursor: default; }
+.lb-zoom { min-width: 58px; font-variant-numeric: tabular-nums; }
+.lb-cover { background: var(--accent); border-color: transparent; color: #fff; margin-left: 4px; }
+.lb-cover:hover:not(:disabled) { background: var(--accent); filter: brightness(1.12); }
+
+/* ---------- every picture of one LoRA ---------- */
+.pic-grid {
+  position: fixed; inset: 0; z-index: 58;
+  display: flex; flex-direction: column;
+  padding: 24px 32px;
+  /* Opaque, no backdrop blur: a blur under a scrolling grid has to be
+     recomposited as every row of pictures arrives, which is what stuttered. */
+  background: rgba(8, 8, 11, .97);
+  animation: lightbox-in .14s ease;
+}
+.pic-grid[hidden], .lightbox[hidden] { display: none; }
+.pic-grid-head { display: flex; align-items: center; gap: 16px; margin-bottom: 16px; padding-right: 48px; }
+.pic-grid-title { margin: 0; font-size: 17px; color: #fff; font-weight: 600;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pic-grid-body {
+  flex: 1 1 auto; overflow-y: auto;
+  display: grid; gap: 10px; align-content: start;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+}
+/* A height-from-width box (padding-bottom: 150% = 2:3). aspect-ratio on a
+   button left the grid rows shorter than the cells, so they overlapped. */
+.pic-grid-cell {
+  position: relative; display: block; height: 0; padding: 0 0 150%;
+  overflow: hidden; cursor: zoom-in;
+  border: 1px solid rgba(255, 255, 255, .14); border-radius: var(--radius-s);
+  background: rgba(255, 255, 255, .04);
+}
+.pic-grid-cell:hover { border-color: var(--accent); }
+/* Off-screen cells skip painting; their size comes from the padding box. */
+.pic-grid-cell { content-visibility: auto; }
+.pic-grid-cell img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: top center; display: block; }
+.lb-gen { display: none; }
+.lightbox.has-info .lb-gen { display: inline-block; }
+.lb-btn.on { background: rgba(255, 255, 255, .26); }
+/* PNG Info beside the picture; the picture makes room rather than being covered. */
+.lightbox.info-open { padding-right: 404px; }
+.lightbox.info-open .lb-next { right: 394px; }
+.lightbox.info-open .lightbox-close { right: 404px; }
+.lightbox.info-open .lb-bar { border-radius: 18px; }
+.lb-info {
+  position: absolute; top: 0; right: 0; bottom: 0; width: 380px;
+  overflow-y: auto; padding: 20px 18px 90px;
+  background: rgba(12, 12, 16, .92);
+  border-left: 1px solid rgba(255, 255, 255, .12);
+  color: #e8e8ee; font-size: 13px; cursor: default;
+}
+.lb-info-block { margin-bottom: 16px; }
+.lb-info-head { display: flex; align-items: center; justify-content: space-between; }
+.lb-info h4 {
+  margin: 0 0 6px; font-size: 11px; letter-spacing: .06em;
+  text-transform: uppercase; color: var(--accent);
+}
+.lb-info-copy {
+  background: none; border: 1px solid rgba(255, 255, 255, .18); color: #ddd;
+  border-radius: 6px; padding: 1px 8px; font-size: 11px; cursor: pointer;
+}
+.lb-info-copy:hover { background: rgba(255, 255, 255, .12); }
+.lb-info-text { margin: 0; white-space: pre-wrap; word-break: break-word; line-height: 1.45; }
+.lb-info-lora { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 3px 0; }
+.lb-info-lora .lb-info-copy { flex: 0 0 auto; }
+.lb-info-params {
+  display: grid; grid-template-columns: max-content 1fr; gap: 3px 12px; margin: 0;
+}
+.lb-info-params dt { color: #9a9aa8; }
+.lb-info-params dd { margin: 0; word-break: break-word; }
 .lightbox-close {
   position: absolute; top: 18px; right: 20px;
   width: 36px; height: 36px; border-radius: 50%;
@@ -1619,3 +1803,338 @@ body.modal-open { overflow: hidden; }
   background: var(--glass-control); border-color: var(--glass-edge);
 }
 :root[data-surface="glass"] .search-wrap #search { background: none; }
+
+/* ---------- generate & png info ----------------------------------------------
+   Same tokens as everything else, so both pages follow theme, accent and
+   surface without a rule of their own. The library filters (sidebar, search)
+   do not apply here, so they step aside. */
+body[data-view="pnginfo"] .sidebar { width: 0; border-right-width: 0; }
+/* LoRA gallery only: nothing about generating. */
+body[data-mode="gallery"] #status-forge,
+body[data-mode="gallery"] .gen-only { display: none !important; }
+.setting-wide { grid-column: 1 / -1; }
+.setting-wide .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.setting-wide input[type="text"] { flex: 1 1 260px; min-width: 0; }
+
+/* On Generate the sidebar holds the form: it widens from the filter column
+   into it. The form pane has a fixed width, so the widening reveals it
+   rather than reflowing it frame by frame. */
+.sidebar { --gen-side-w: min(480px, 46vw); }
+.sidebar-gen { display: none; width: var(--gen-side-w); flex: 1 1 auto; min-height: 0; }  /* width is fixed by width; shrinking here is height (column flex) */
+body[data-view="generate"] .sidebar,
+body.sidebar-collapsed[data-view="generate"] .sidebar {
+  width: var(--gen-side-w); border-right-width: 1px;
+}
+body[data-view="generate"] .sidebar-scroll,
+body[data-view="generate"] .sidebar-pinned { display: none; }
+body[data-view="generate"] .sidebar-gen { display: flex; animation: side-in .32s ease; }
+@keyframes side-in { from { opacity: 0; } }
+.sidebar-gen .gen-form { flex: 1 1 auto; width: 100%; padding: 18px 16px 18px 18px; }
+body[data-view="generate"] .topbar-centre,
+body[data-view="pnginfo"] .topbar-centre { visibility: hidden; }
+body[data-view="generate"] #sidebar-toggle,
+body[data-view="pnginfo"] #sidebar-toggle { visibility: hidden; }
+
+.gen-layout {
+  flex: 1 1 auto; min-height: 0;
+  display: grid; grid-template-columns: minmax(0, 1fr);
+  gap: var(--gap); padding: 18px;
+}
+.gen-form, .gen-output {
+  min-height: 0; overflow-y: auto;
+  display: flex; flex-direction: column; gap: var(--gap);
+}
+.gen-form { padding-right: 4px; }
+.gen-form label, .gen-label-row > span:first-child { font-size: 12.5px; font-weight: 600; color: var(--text-muted); }
+.gen-label-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.gen-label-row h3 { margin: 0; }
+
+.gen-conn { gap: 8px; }
+.gen-conn-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.gen-conn-text { flex: 1 1 160px; font-size: 13px; min-width: 0; }
+.gen-conn-settings { display: flex; flex-direction: column; gap: 8px; }
+.gen-conn-settings em { font-style: normal; font-weight: 400; }
+
+.gen-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 12px; }
+.gen-grid .span-all { grid-column: 1 / -1; }
+.gen-grid p { margin: 0; }
+.gen-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.gen-field > span { font-size: 12.5px; font-weight: 600; color: var(--text-muted); }
+.gen-field .picker, .gen-field .picker-button { width: 100%; }
+.gen-seed { display: flex; gap: 6px; align-items: center; }
+.gen-seed input { flex: 1 1 0; min-width: 0; }
+.gen-size { display: flex; gap: 8px; align-items: flex-end; }
+.gen-size > .gen-field { flex: 1 1 0; }
+.gen-size > .btn { flex: 0 0 auto; margin-bottom: 2px; }
+.gen-presets { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+.gen-presets .btn { font-variant-numeric: tabular-nums; }
+.gen-hires-toggle { margin-top: 4px; font-weight: 600; }
+
+/* Forge indicator, pinned to the right of the status strip */
+.status-forge {
+  margin-left: auto; flex: 0 0 auto;
+  display: inline-flex; align-items: center; gap: 7px;
+  padding: 3px 11px; border-radius: var(--radius-pill);
+  border: 1px solid var(--border); background: var(--bg-sunken);
+  color: var(--text-muted); font: inherit; font-size: 12px; cursor: pointer;
+  white-space: nowrap; font-variant-numeric: tabular-nums;
+  transition: border-color var(--speed), color var(--speed);
+}
+.status-forge:hover { border-color: var(--accent); color: var(--text); }
+.status-forge.is-ready, .status-forge.is-busy { color: var(--text); }
+.status-forge.is-starting { border-color: rgba(var(--accent-rgb), .5); color: var(--text); }
+.status-forge.is-failed { border-color: var(--err); }
+/* An indeterminate bar: Forge reports stages, not a percentage. */
+.status-forge-bar {
+  position: relative; width: 54px; height: 4px; border-radius: 99px;
+  background: var(--bg-raised); overflow: hidden;
+}
+.status-forge-bar > span {
+  position: absolute; top: 0; bottom: 0; width: 40%; border-radius: 99px;
+  background: var(--accent); animation: forge-sweep 1.4s ease-in-out infinite;
+}
+@keyframes forge-sweep { 0% { left: -40%; } 100% { left: 100%; } }
+@media (prefers-reduced-motion: reduce) {
+  .status-forge-bar > span { animation: none; left: 30%; }
+}
+:root[data-surface="glass"] .status-forge { background: var(--glass-control); border-color: var(--glass-edge); }
+.gen-field em { font-style: normal; font-weight: 400; }
+.gen-modules { display: flex; flex-wrap: wrap; gap: 6px; }
+.gen-modules .chip { cursor: pointer; border-color: var(--border); background: var(--bg-sunken); }
+.gen-modules .chip.on { background: var(--accent-soft); border-color: var(--accent); }
+.gen-modules .chip:hover { border-color: var(--accent); }
+/* A LoRA made for a different model family than the checkpoint */
+.gen-lora.mismatch { border-color: var(--err); }
+.gen-lora-warn { flex: 1 1 100%; font-size: 12px; color: var(--err); }
+.gen-lora-hit.mismatch { opacity: .5; }
+.gen-lora-hit.mismatch .gen-lora-hit-text span { color: var(--err); }
+
+/* LoRA search: a field with a results panel under it */
+.gen-lora-search { position: relative; flex: 1 1 auto; max-width: 300px; }
+.gen-lora-search input { padding: 5px 10px; font-size: 13px; }
+/* Lives on <body>, positioned from the field (see placeResults in
+   generate.js). Inside the form it was clipped by the scrolling column and,
+   with glass surfaces, painted under the next panel: each blurred panel is
+   its own stacking context. */
+.gen-lora-results {
+  position: fixed; z-index: 60;
+  overflow-y: auto; overscroll-behavior: contain;
+  background: var(--panel); border: 1px solid var(--border-strong);
+  border-radius: var(--radius-s); box-shadow: var(--shadow); padding: 4px;
+}
+.gen-lora-count { padding: 4px 8px 6px; font-size: 11.5px; color: var(--text-muted); }
+.gen-lora-hit {
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  padding: 6px; border: 0; border-radius: var(--radius-s);
+  background: none; color: var(--text); font: inherit; text-align: left; cursor: pointer;
+}
+.gen-lora-hit:hover, .gen-lora-hit:focus-visible { background: var(--accent-soft); }
+.gen-lora-hit.on { opacity: .55; }
+.gen-lora-hit-text { display: flex; flex-direction: column; min-width: 0; }
+.gen-lora-hit-text strong, .gen-lora-hit-text span {
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.gen-thumb {
+  width: 40px; height: 52px; flex: 0 0 auto; border-radius: 6px; overflow: hidden;
+  background: var(--bg-sunken); display: block;
+}
+.gen-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+
+.gen-loras { display: flex; flex-direction: column; gap: 6px; }
+.gen-loras > p { margin: 0; }
+.gen-lora {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+  padding: 6px; border: 1px solid var(--border); border-radius: var(--radius-s);
+  background: var(--bg-raised);
+}
+.gen-lora-body { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+.gen-lora-name {
+  background: none; border: 0; padding: 0; color: var(--text); font: inherit; font-weight: 600;
+  text-align: left; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.gen-lora-name:hover { color: var(--accent-hover); }
+.gen-lora-row { display: flex; gap: 6px; align-items: center; }
+.gen-lora-row input { width: 74px; padding: 3px 8px; font-size: 12.5px; }
+.gen-trigger-menu {
+  flex: 1 1 100%; display: flex; flex-wrap: wrap; gap: 5px; align-items: center;
+  padding: 6px 2px 2px; border-top: 1px solid var(--border);
+}
+.gen-trigger-menu .chip { cursor: pointer; }
+.gen-trigger-menu .chip:hover { border-color: var(--accent); }
+.gen-trigger-menu .chip.on { opacity: .55; }
+
+/* Output column */
+/* Stays at the top of the output column while it scrolls. */
+.gen-actions {
+  display: flex; gap: 10px;
+  position: sticky; top: 0; z-index: 5;
+  border-radius: 999px; box-shadow: 0 8px 22px -10px rgba(0, 0, 0, .7);
+}
+/* No glass offset: the sticky edge is the column's padding edge, and glass
+   already pads the column below the chrome. */
+.gen-go { flex: 1 1 auto; justify-content: center; padding: 11px; font-size: 15px; font-weight: 600; }
+.gen-stage {
+  position: relative; flex: 0 0 auto;
+  min-height: 46vh; max-height: 72vh;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--bg-sunken); border: 1px solid var(--border); border-radius: var(--radius);
+  overflow: hidden;
+}
+.gen-stage img { max-width: 100%; max-height: 72vh; object-fit: contain; display: block; cursor: zoom-in; }
+.gen-hist { cursor: zoom-in; }
+.gen-placeholder { margin: 0; }
+.gen-progress {
+  position: absolute; left: 12px; right: 12px; bottom: 12px;
+  display: flex; align-items: center; gap: 10px;
+  padding: 8px 12px; border-radius: var(--radius-s);
+  background: var(--panel); border: 1px solid var(--border); box-shadow: var(--shadow);
+  font-size: 12.5px; font-variant-numeric: tabular-nums;
+}
+.gen-progress-bar { flex: 1 1 auto; height: 5px; background: var(--bg-sunken); border-radius: 99px; overflow: hidden; }
+.gen-progress-fill { height: 100%; width: 0; background: var(--accent); border-radius: 99px; transition: width .3s ease; }
+.gen-i2i { display: grid; grid-template-columns: 140px minmax(0, 1fr); gap: 12px; align-items: start; }
+.gen-i2i-drop {
+  aspect-ratio: 3 / 4; display: flex; align-items: center; justify-content: center;
+  border: 2px dashed var(--border-strong); border-radius: var(--radius-s);
+  background: var(--bg-sunken); cursor: pointer; overflow: hidden; text-align: center; padding: 6px;
+  transition: border-color var(--speed), background var(--speed);
+}
+.gen-i2i-drop:hover, .gen-i2i-drop:focus-visible, .gen-i2i-drop.over { border-color: var(--accent); background: var(--accent-soft); }
+.gen-i2i-drop img { width: 100%; height: 100%; object-fit: contain; display: block; }
+.gen-i2i-drop.has-image { padding: 0; border-style: solid; }
+.gen-i2i-side { display: flex; flex-direction: column; gap: 8px; }
+.gen-i2i-drop canvas { width: 100%; height: 100%; object-fit: contain; display: block; }
+.gen-tools { display: flex; flex-wrap: wrap; gap: 4px; margin: 4px 0 6px; }
+.gen-tools .btn[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--accent-ink, #fff); }
+.gen-tool-note { margin: 0 0 10px; }
+#gen-i2i-fields > .gen-grid { margin-top: 12px; }
+.gen-field.is-off { opacity: .45; pointer-events: none; }
+/* Generate's pages: each shows only its own settings. */
+body:not([data-gen="img2img"]) .i2i-only,
+body:not([data-gen="extras"]) .ex-only,
+body:not([data-gen="txt2img"]) .t2i-only,
+body[data-gen="extras"] .not-ex,
+body[data-gen="txt2img"] .gen-pic-panel { display: none !important; }
+.gen-seg { display: inline-flex; gap: 0; }
+.gen-seg .btn { border-radius: 0; }
+.gen-seg .btn:first-child { border-radius: var(--radius-s) 0 0 var(--radius-s); }
+.gen-seg .btn:last-child { border-radius: 0 var(--radius-s) var(--radius-s) 0; margin-left: -1px; }
+.gen-seg .btn[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--accent-ink, #fff); }
+.gen-mask-drop { aspect-ratio: auto; min-height: 84px; }
+.gen-mask-drop img { max-height: 120px; }
+
+/* The Generate menu in the top bar */
+.nav-menu { position: relative; display: inline-flex; }
+.nav-menu .btn { display: inline-flex; align-items: center; gap: 6px; }
+.nav-caret { opacity: .7; transition: transform var(--speed); }
+#nav-generate[aria-expanded="true"] .nav-caret { transform: rotate(180deg); }
+body[data-mode="gallery"] .nav-caret { display: none; }
+.nav-menu-list {
+  position: absolute; top: calc(100% + 6px); left: 0; z-index: 70; min-width: 250px;
+  display: flex; flex-direction: column; padding: 6px;
+  background: var(--bg-raised); border: 1px solid var(--border-strong);
+  border-radius: var(--radius); box-shadow: 0 12px 32px rgba(0, 0, 0, .35);
+}
+.nav-menu-list[hidden] { display: none; }
+.nav-menu-list button {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 2px; text-align: left;
+  padding: 8px 10px; border: 0; border-radius: var(--radius-s); background: none; color: inherit;
+  font: inherit; cursor: pointer;
+}
+.nav-menu-list button span { font-size: 12px; color: var(--text-muted); }
+.nav-menu-list button:hover, .nav-menu-list button:focus-visible { background: var(--accent-soft); outline: none; }
+.nav-menu-list button[aria-checked="true"] b { color: var(--accent); }
+.gen-field select { width: 100%; }
+
+/* Painting on a picture (imgedit.js) */
+.ed {
+  position: fixed; inset: 0; z-index: 61; display: flex; flex-direction: column;
+  background: rgba(8, 8, 11, .96); outline: none;
+}
+.ed-stage { position: relative; flex: 1 1 auto; min-height: 0; overflow: hidden; cursor: none; touch-action: none; }
+.ed-stage.can-pan, .ed-stage.panning { cursor: grab; }
+.ed-stage.panning { cursor: grabbing; }
+.ed-wrap { position: absolute; left: 0; top: 0; transform-origin: 0 0; box-shadow: 0 8px 40px rgba(0,0,0,.6); }
+.ed-wrap canvas { display: block; }
+.ed-wrap .ed-marks { position: absolute; inset: 0; }
+.ed-ring {
+  position: absolute; left: 0; top: 0; pointer-events: none; border-radius: 50%;
+  border: 1.5px solid #fff; box-shadow: 0 0 0 1px rgba(0,0,0,.7), inset 0 0 0 1px rgba(0,0,0,.5);
+}
+.ed-stage.can-pan .ed-ring, .ed-stage.panning .ed-ring { display: none; }
+.ed-bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 16px;
+  border-top: 1px solid var(--border); background: var(--bg-raised, #16161b);
+}
+.ed-title { font-weight: 600; margin-right: 8px; }
+.ed-bar .btn[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--accent-ink, #fff); }
+.ed-bar input[type="range"] { width: 160px; }
+.ed-bar input[type="color"] { width: 34px; height: 26px; padding: 0; border: 1px solid var(--border); border-radius: 6px; background: none; }
+.ed-size { min-width: 48px; font-variant-numeric: tabular-nums; color: var(--text-muted); }
+.ed-spacer { flex: 1 1 auto; }
+.gen-i2i-side p { margin: 0; }
+.gen-i2i-side .btn { align-self: flex-start; }
+:root[data-surface="glass"] .gen-i2i-drop { background: var(--glass-control); border-color: var(--glass-edge); }
+.gen-infotext {
+  margin: 0; padding: 10px 12px; max-height: 180px; overflow: auto;
+  background: var(--bg-sunken); border: 1px solid var(--border); border-radius: var(--radius-s);
+  font-family: var(--mono); font-size: 12px; white-space: pre-wrap; word-break: break-word;
+  color: var(--text-muted);
+}
+.gen-history-head { display: flex; align-items: center; justify-content: space-between; }
+.gen-history-head h3 { margin: 0; }
+.gen-history { display: grid; grid-template-columns: repeat(auto-fill, minmax(92px, 1fr)); gap: 8px; }
+.gen-history > p { grid-column: 1 / -1; margin: 0; }
+.gen-hist {
+  aspect-ratio: 3 / 4; padding: 0; border: 2px solid transparent; border-radius: var(--radius-s);
+  background: var(--bg-sunken); overflow: hidden; cursor: pointer;
+}
+.gen-hist img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.gen-hist-all { position: relative; }
+.gen-hist-all img { filter: blur(2px) brightness(.45); transform: scale(1.1); }
+.gen-hist-all-label {
+  position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+  color: #fff; font-size: 13px; font-weight: 600;
+}
+.gen-hist:hover { border-color: var(--border-strong); }
+.gen-hist.on { border-color: var(--accent); }
+
+/* PNG Info */
+.pi-layout {
+  flex: 1 1 auto; min-height: 0;
+  display: grid; grid-template-columns: minmax(280px, 40%) minmax(0, 1fr);
+  gap: var(--gap); padding: 18px;
+}
+.pi-drop {
+  min-height: 0; display: flex; align-items: center; justify-content: center;
+  border: 2px dashed var(--border-strong); border-radius: var(--radius);
+  background: var(--bg-sunken); cursor: pointer; overflow: hidden;
+  transition: border-color var(--speed), background var(--speed);
+}
+.pi-drop:hover, .pi-drop:focus-visible, .pi-drop.over { border-color: var(--accent); background: var(--accent-soft); }
+.pi-drop img { max-width: 100%; max-height: 100%; object-fit: contain; display: block; }
+.pi-hint { display: flex; flex-direction: column; align-items: center; gap: 4px; text-align: center; padding: 20px; }
+.pi-result { min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: var(--gap); }
+.pi-result > .row { flex: 0 0 auto; }
+.pi-section { gap: 8px; }
+.pi-section h3 { margin: 0; }
+.pi-section summary { cursor: pointer; font-weight: 600; }
+.pi-text { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 13.5px; line-height: 1.5; }
+.pi-lora { display: flex; align-items: center; gap: 10px; }
+.pi-lora .grow { min-width: 0; }
+.pi-params {
+  display: grid; grid-template-columns: max-content minmax(0, 1fr);
+  gap: 5px 14px; margin: 0; font-size: 13px;
+}
+.pi-params dt { color: var(--text-muted); }
+.pi-params dd { margin: 0; word-break: break-word; }
+
+:root[data-surface="glass"] .gen-stage,
+:root[data-surface="glass"] .pi-drop,
+:root[data-surface="glass"] .gen-infotext { background: var(--glass-control); border-color: var(--glass-edge); }
+
+@media (max-width: 900px) {
+  .gen-layout, .pi-layout { grid-template-columns: 1fr; overflow-y: auto; }
+  .gen-output, .pi-result { overflow: visible; }
+  .pi-drop { min-height: 260px; }
+}

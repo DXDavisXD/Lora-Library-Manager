@@ -1,15 +1,50 @@
 # LoRA Library Manager
 
 A local-first manager for **large** Stable Diffusion LoRA libraries — built around
-the assumption that you have 1500+ models, not 50.
+the assumption that you have 1500+ models, not 50. Use it as a gallery only, or
+let it drive your own Forge / Forge Neo / AUTOMATIC1111 and generate with the
+library at hand.
 
-It coexists with Forge / AUTOMATIC1111 rather than replacing them: your folder
-layout is left alone, sidecar files keep working, and nothing is moved unless
-you ask.
+It works alongside your WebUI rather than replacing it: your folder layout is
+left alone, sidecar files keep working, and nothing is moved unless you ask.
+
+**Current version: 3.1.0** — see [What's new](#whats-new).
 
 ![The gallery](docs/gallery.webp)
 
 *Screenshots are from a real library of 107 models, with "Hide NSFW" on.*
+
+---
+
+## What's new
+
+### 3.1.0
+
+- **Generate pages.** Text to image, Image to image, Extras and PNG Info in one
+  menu, run by your own WebUI. LoRAs are picked from the library with their
+  weights and trigger words. See [Generate's pages](#generates-pages).
+- **Image to image tools.** Sketch, inpaint, inpaint sketch, inpaint upload and
+  extend (outpaint), with a full-screen paint editor.
+- **Extras.** Upscaling and GFPGAN / CodeFormer face restoration.
+- **Your pictures, per LoRA.** Cards count the pictures you made with each LoRA
+  and the detail panel shows them.
+- **Picture viewer.** Previous and next, zoom, a filmstrip, the picture's saved
+  settings, reuse settings or seed, and make cover.
+- **First-run choice.** Gallery only, or gallery + image generation. With the
+  second, the LoRA, checkpoint and output folders come from the WebUI.
+- **Starts and stops with you.** Atlas can start Forge when it starts, and quits
+  (with the Forge it started) once its last tab is closed.
+
+The new image to image and Extras pages have been tested against a stand-in for
+the WebUI's API, not yet against a real one.
+
+### 3.0.0, fixes from November 2026
+
+- Ratings, notes and collections follow a LoRA that is renamed or moved.
+- Deleting a model removes only that model's files; cleanup leaves your own
+  files alone.
+- Collection names are unique, and existing duplicates are merged.
+- Thumbnails already seen show instantly, and a missing Pillow is reported.
 
 ---
 
@@ -72,12 +107,29 @@ pip install -r requirements.txt
 python run.py
 ```
 
-That's it. With no arguments Atlas runs a one-time wizard: it searches the
-usual Forge / A1111 / ComfyUI locations, shows what it found with model counts
-and sizes, and lets you pick or type a path. An API key is optional and it says
-so. Then it scans (read-only) and opens the gallery.
+That's it. With no arguments Atlas runs a one-time wizard. Its first question
+is how you will use it:
 
-Re-run the wizard any time with `python run.py setup`.
+- **Gallery + image generation.** Atlas looks for Stable Diffusion WebUI
+  installs (Forge, Forge Neo, reForge, A1111), including Stability Matrix and
+  Pinokio layouts, and lists them with their LoRA counts. You pick one or type
+  its folder. Everything else is read from that WebUI rather than asked: its
+  LoRA folder (`--lora-dir` in `webui-user.bat` / `.sh`, otherwise
+  `models/Lora`) becomes the library, its checkpoint folders are noted, its
+  port comes from `--port`, and pictures are saved and read where its own
+  settings put them (`outputs/txt2img-images` and so on, or whatever you set
+  in the WebUI). Atlas starts the WebUI for you when it starts.
+- **LoRA gallery only.** Atlas searches the usual Forge / A1111 / ComfyUI
+  locations for LoRA folders, shows model counts and sizes, and lets you pick
+  or type a path. Nothing about generating is shown, and no WebUI is started.
+
+An API key is optional and it says so. Then it scans (read-only) and opens the
+gallery.
+
+Re-run the wizard any time with `python run.py setup`, or switch between the
+two in **Manage → Settings → How Atlas is used**. Picking another WebUI from
+the Generate page's engine list (or changing its folder there) moves the
+library to that WebUI's LoRA folder too.
 
 ### Coming from 2.x
 
@@ -151,6 +203,53 @@ collection* physically moves the model and all its sidecars into a matching
 folder. Copy buttons produce a ready-made `<lora:name:weight>` tag or the full
 trigger list.
 
+## Generate's pages
+
+The **Generate** button in the top bar is a menu, like Forge's tabs:
+**Text to image**, **Image to image**, **Extras** and **PNG Info**. The button
+names the page you are on. Each page shows only its own settings; the prompt,
+LoRAs, checkpoint and sampler settings are shared by the first two. With a
+gallery-only set-up the button goes straight to PNG Info.
+
+### Image to image
+
+A picture can come from a file you drop in, or from any result: the picture
+viewer has **Use as input**, **Inpaint** and **Upscale** buttons. Then pick a
+tool:
+
+| Tool | What it does |
+|---|---|
+| img2img | The whole picture is redrawn from your prompt. Denoising sets how far it may move. |
+| Sketch | Draw rough shapes and colours on the picture; the whole picture is redrawn following them. |
+| Inpaint | Paint over the part to change; only that part is redrawn. |
+| Inpaint sketch | Draw colours over the part to change; only that part is redrawn, following your colours. |
+| Inpaint upload | Use a mask made elsewhere: white is redrawn, black is kept. It is stretched to the picture. |
+| Extend | Outpainting: adds room on any side (or to 16:9), starts it from the stretched edges and redraws it with a little overlap so the seam disappears. |
+
+Every tool has Forge's **Resize mode** (just resize, crop and resize, resize
+and fill, latent upscale) and **Resize by** a scale or **Resize to** Width ×
+Height. The inpaint tools add masked content, mask blur, inpaint area (whole
+picture or only masked, with padding) and "inpaint not masked".
+
+Painting happens in a full-screen editor: brush and eraser, size (`[` `]`),
+colour for the sketch tools, undo and redo, mouse-wheel zoom, and pan with the
+right or middle button or Space + drag. Strokes are kept as lines rather than
+pixels, so undo costs nothing however large the picture. The masks and sketched
+pictures are made only when you press Generate.
+
+### Extras
+
+Forge's Extras tab: **Scale by** (1–8×) or **Scale to** a width and height,
+with crop to fit; Upscaler 1, and Upscaler 2 blended in by its visibility;
+GFPGAN and CodeFormer face restoration (CodeFormer weight 0 is the strongest);
+and whether to upscale before restoring faces. No prompt is needed.
+
+Results are saved where Forge saves them: `img2img-images/<date>/` for image
+to image, `extras-images/` for Extras. An Extras copy keeps the original's
+settings in its PNG info, with what Extras did added once, so **Reuse
+settings** still works on it. It does not count as another picture of its
+LoRAs.
+
 ## The Manage page
 
 ![The Manage page](docs/manage.webp)
@@ -194,6 +293,8 @@ python run.py hash                  # hash everything (needed for dedupe/backup)
 python run.py backup export
 python run.py backup restore <file>
 python run.py doctor                # check the environment
+python run.py serve --no-forge      # don't start the WebUI this time
+python run.py serve --keep-running  # stay up after the last tab is closed
 ```
 
 ---
@@ -353,6 +454,9 @@ no per-component theme overrides, so a new component cannot ship half-themed.
 run.py                  CLI entry point
 atlas/
   config.py             settings; env-first secrets
+  forge.py              WebUI client: folders, start/stop, jobs, PNG info
+  genindex.py           which LoRAs each generated picture used
+  lifecycle.py          quits when the last browser tab closes
   db.py                 SQLite schema, WAL, FTS5 maintenance
   scanner.py            single-pass filesystem discovery
   hashing.py            lazy, cached, parallel SHA-256
@@ -366,12 +470,13 @@ atlas/
   organizer.py          move planning, collision-safe apply, orphan sweep
   folders.py            existing folder tree -> nested collections
   backup.py             .llmb export/restore, optional re-download
-  onboarding.py         first-run wizard and library discovery
+  onboarding.py         first-run wizard, library and WebUI discovery
   api.py                JSON handlers and the route table
   server.py             HTTP, auth, static and media serving
   providers/            base contract, registry, CivitAI, Arcenciel
-  static/               index.html, app.css, app.js
-tests/test_atlas.py     159 tests
+  static/               index.html, app.css, app.js (gallery),
+                        generate.js (Generate), imgedit.js (paint editor)
+tests/test_atlas.py     226 tests
 docs/                   README screenshots
 ```
 
@@ -381,7 +486,7 @@ docs/                   README screenshots
 python -m unittest discover -s tests -v
 ```
 
-159 tests, no network access, each against a throwaway library.
+226 tests, no network access, each against a throwaway library.
 
 ---
 
@@ -398,11 +503,16 @@ per-version user data, multi-image previews, the live dashboard (SSE logs,
 health, sync triggers, settings), backup export/restore including re-download of
 missing models, and folder structure adoption.
 
+**New in 3.x:** generating through a local WebUI, image to image and inpainting,
+Extras, and a record of which pictures used which LoRA.
+
 **Not built yet:**
 
 | Feature | Note |
 |---|---|
 | Prompt builder | Not started |
+| Soft inpainting, variation seeds | In the WebUI, not yet on the Generate pages |
+| Image to image batch | One starting picture at a time |
 | Automatic file organisation | Deliberate — it adopts your layout instead of imposing one |
 | Hover preview on cards | The detail view has the full image and a thumbnail strip |
 | Standalone model downloading | Wired for backup restore only; no "download this model" button |

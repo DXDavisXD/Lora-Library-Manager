@@ -40,7 +40,8 @@ SELECT_FIELDS = """
     u.weight, u.negative_prompt AS user_negative, u.use_count, u.last_used,
     (SELECT p.path FROM preview p WHERE p.file_id = f.id
        ORDER BY p.is_primary DESC, p.path LIMIT 1) AS preview_path,
-    (SELECT COUNT(*) FROM preview p WHERE p.file_id = f.id) AS preview_count
+    (SELECT COUNT(*) FROM preview p WHERE p.file_id = f.id) AS preview_count,
+    (SELECT COUNT(*) FROM gen_image_lora g WHERE g.name = f.stem) AS image_count
 """
 
 
@@ -237,6 +238,7 @@ def serialise(row) -> dict[str, Any]:
         "last_used": row["last_used"],
         "preview": row["preview_path"],
         "preview_count": row["preview_count"] or 0,
+        "image_count": row["image_count"] or 0,
     }
 
 
@@ -270,6 +272,8 @@ def get_model(conn, file_id: int) -> dict[str, Any] | None:
             "SELECT path FROM preview WHERE file_id=? ORDER BY is_primary DESC, path", (file_id,)
         )
     ]
+    from . import genindex
+    data["image_count"], data["images"] = genindex.images_for(conn, row["stem"], 5)
     data["collections"] = [
         {"id": r["id"], "name": r["name"]}
         for r in conn.execute(

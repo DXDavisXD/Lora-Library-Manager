@@ -2253,5 +2253,1024 @@ class TestReviewRegressions(LibraryFixture):
         self.assertEqual(ctx.exception.status, 400)
 
 
+
+# ---------------------------------------------------------------------------
+# Generate (through Forge) and PNG info
+# ---------------------------------------------------------------------------
+
+def _tiny_png(text: dict | None = None) -> bytes:
+    """A valid 1x1 PNG, optionally with tEXt chunks, built without Pillow."""
+    import struct
+    import zlib
+
+    def chunk(kind: bytes, body: bytes) -> bytes:
+        return (struct.pack(">I", len(body)) + kind + body
+                + struct.pack(">I", zlib.crc32(kind + body) & 0xFFFFFFFF))
+
+    out = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+    for key, value in (text or {}).items():
+        out += chunk(b"tEXt", key.encode("latin-1") + b"\0" + value.encode("latin-1"))
+    out += chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00")) + chunk(b"IEND", b"")
+    return out
+
+
+INFOTEXT = (
+    "masterpiece, 1girl, \u200bsolo, <lora:SousouNoFrieren_Frieren_IlluXL:0.9>, frieren\n"
+    "Negative prompt: lowres, bad hands\n"
+    'Steps: 28, Sampler: Euler a, Schedule type: Automatic, CFG scale: 5.5, Seed: 4404, '
+    'Size: 832x1216, Model: waiIllustriousSDXL_v160, Clip skip: 2, '
+    'Lora hashes: "SousouNoFrieren_Frieren_IlluXL: 44b98bbd3e26", Hires upscale: 1.5'
+)
+
+
+class TestForgePayload(unittest.TestCase):
+
+    def test_loras_are_appended_as_tags(self):
+        from atlas import forge
+        body = forge.build_payload({
+            "prompt": "1girl", "loras": [{"name": "Rin", "weight": 0.9}, {"name": "Style"}],
+        })
+        self.assertEqual(body["prompt"], "1girl, <lora:Rin:0.9> <lora:Style:1>")
+
+    def test_unknown_fields_never_reach_forge(self):
+        from atlas import forge
+        body = forge.build_payload({"prompt": "x", "outpath_samples": "C:/Windows",
+                                    "script_name": "evil", "save_images": True})
+        self.assertNotIn("outpath_samples", body)
+        self.assertNotIn("script_name", body)
+        self.assertFalse(body["save_images"])
+
+    def test_hires_fix_carries_the_field_forge_needs(self):
+        from atlas import forge
+        body = forge.build_payload({"prompt": "x", "enable_hr": True, "hr_scale": 1.5})
+        self.assertEqual(body["hr_additional_modules"], ["Use same choices"])
+        self.assertNotIn("enable_hr", forge.build_payload({"prompt": "x"}))
+
+    def test_bad_input_is_refused(self):
+        from atlas import forge
+        for params in ({"prompt": ""}, {"prompt": "x", "steps": 0}, {"prompt": "x", "cfg_scale": "a"},
+                       {"prompt": "x", "loras": [{"name": "a:b>"}]}, {"prompt": "x", "width": 99999}):
+            with self.assertRaises(forge.ForgeError, msg=params) as ctx:
+                forge.build_payload(params)
+            self.assertEqual(ctx.exception.status, 400)
+
+    def test_img2img_uses_denoise_and_drops_hires(self):
+        from atlas import forge
+        body = forge.build_payload({"prompt": "x", "init_image": {"path": "a.png"},
+                                    "denoising_strength": 0.4, "enable_hr": True})
+        self.assertEqual(body["denoising_strength"], 0.4)
+        self.assertNotIn("enable_hr", body)
+        self.assertNotIn("init_images", body)      # attached by start(), not from the browser
+
+    def test_face_fix_becomes_an_adetailer_pass(self):
+        from atlas import forge
+        body = forge.build_payload({"prompt": "x", "adetailer": {
+            "model": "face_yolov8n.pt", "denoising_strength": 0.35, "prompt": "smile"}})
+        enabled, skip_img2img, args = body["alwayson_scripts"]["ADetailer"]["args"]
+        self.assertTrue(enabled)
+        self.assertFalse(skip_img2img)
+        self.assertEqual(args["ad_model"], "face_yolov8n.pt")
+        self.assertEqual(args["ad_denoising_strength"], 0.35)
+        self.assertEqual(args["ad_prompt"], "smile")
+        self.assertNotIn("alwayson_scripts", forge.build_payload({"prompt": "x"}))
+
+    def test_face_fix_refuses_odd_model_names(self):
+        from atlas import forge
+        for face in ({"model": "../../x.pt"}, {"model": "a<b"}, {"confidence": 2}, "yes"):
+            with self.assertRaises(forge.ForgeError):
+                forge.build_payload({"prompt": "x", "adetailer": face})
+
+    def test_size_is_rounded_to_a_multiple_of_eight(self):
+        from atlas import forge
+        body = forge.build_payload({"prompt": "x", "width": 833, "height": 1219})
+        self.assertEqual((body["width"], body["height"]), (832, 1216))
+
+
+class TestPngInfo(unittest.TestCase):
+
+    def test_infotext_is_split_into_parts(self):
+        from atlas import forge
+        parsed = forge.parse_infotext(INFOTEXT)
+        self.assertTrue(parsed["prompt"].startswith("masterpiece, 1girl, solo"))
+        self.assertNotIn("\u200b", parsed["prompt"])
+        self.assertEqual(parsed["negative_prompt"], "lowres, bad hands")
+        self.assertEqual(parsed["params"]["Steps"], "28")
+        self.assertEqual(parsed["params"]["Size"], "832x1216")
+        self.assertEqual(parsed["params"]["Lora hashes"], "SousouNoFrieren_Frieren_IlluXL: 44b98bbd3e26")
+        self.assertEqual(parsed["loras"], [{"name": "SousouNoFrieren_Frieren_IlluXL", "weight": 0.9}])
+
+    def test_text_without_settings_is_all_prompt(self):
+        from atlas import forge
+        parsed = forge.parse_infotext("just a prompt, nothing else")
+        self.assertEqual(parsed["prompt"], "just a prompt, nothing else")
+        self.assertEqual(parsed["params"], {})
+
+    def test_png_text_round_trip_keeps_unicode(self):
+        from atlas import forge
+        png = forge.add_png_text(_tiny_png({"Software": "test"}), "parameters", "猫, café")
+        texts = forge.read_png_text(png)
+        self.assertEqual(texts["parameters"], "猫, café")
+        self.assertEqual(texts["Software"], "test")
+
+    def test_non_png_without_pillow_text_is_empty(self):
+        from atlas import forge
+        self.assertEqual(forge.read_png_text(b"GIF89a..."), {})
+
+
+class TestForgeConnection(LibraryFixture):
+
+    def test_only_loopback_addresses_are_accepted(self):
+        from atlas import forge
+        for url in ("http://192.168.1.5:7860", "http://example.com", "file:///etc/passwd"):
+            config.set_many({"forge_url": url})
+            with self.assertRaises(forge.ForgeError):
+                forge.base_url()
+        config.set_many({"forge_url": "http://localhost:7861/"})
+        self.assertEqual(forge.base_url(), "http://localhost:7861")
+
+    def test_forge_folder_is_found_above_the_library(self):
+        from atlas import forge
+        forge_root = self.root.parent
+        (forge_root / "launch.py").write_text("", encoding="utf-8")
+        (forge_root / "modules").mkdir()
+        self.assertEqual(forge.forge_dir(), forge_root)
+        self.assertEqual(forge.output_dir(), forge_root / "outputs")
+
+    def test_offline_forge_reports_status_not_an_error(self):
+        from atlas import forge, server
+        config.set_many({"forge_url": f"http://127.0.0.1:{server.find_port(47900)}"})
+        status = forge.status()
+        self.assertFalse(status["online"])
+        self.assertEqual(status["reason"], "offline")
+
+
+class TestBrowserWatch(unittest.TestCase):
+    """When closing the browser should quit Atlas, and when it must not.
+
+    The server sees a closed tab only when a write to its socket fails, so in
+    these timelines the open-page count drops a few seconds after the goodbye.
+    """
+
+    def watch(self):
+        from atlas.lifecycle import BrowserWatch
+        self.now = 0.0
+        return BrowserWatch(after_goodbye=10, after_drop=600, goodbye_stale=60,
+                            clock=lambda: self.now)
+
+    def tick(self, w, at, pages, busy=False):
+        self.now = at
+        return w.should_exit(pages, busy)
+
+    def test_never_quits_before_a_page_has_opened(self):
+        w = self.watch()
+        self.assertFalse(self.tick(w, 10_000, 0))
+
+    def test_closing_the_last_tab_quits_after_the_short_grace(self):
+        w = self.watch()
+        self.tick(w, 0, 1)
+        self.now = 100
+        w.goodbye()
+        self.assertFalse(self.tick(w, 101, 1))      # socket not yet known to be dead
+        self.assertFalse(self.tick(w, 115, 0))      # noticed 15 s later
+        self.assertFalse(self.tick(w, 120, 0))
+        self.assertTrue(self.tick(w, 126, 0))
+
+    def test_a_reload_reconnects_in_time_and_keeps_running(self):
+        w = self.watch()
+        self.tick(w, 0, 1)
+        self.now = 100
+        w.goodbye()
+        self.tick(w, 101, 2)                         # new page up before the old socket dies
+        self.tick(w, 110, 1)
+        self.assertFalse(self.tick(w, 500, 1))
+
+    def test_a_reload_after_the_old_socket_died_keeps_running(self):
+        w = self.watch()
+        self.tick(w, 0, 1)
+        self.now = 100
+        w.goodbye()
+        self.tick(w, 101, 0)
+        self.assertFalse(self.tick(w, 104, 1))       # reloaded page connects
+        self.assertFalse(self.tick(w, 200, 1))
+
+    def test_one_of_two_tabs_closing_keeps_running(self):
+        w = self.watch()
+        self.tick(w, 0, 2)
+        self.now = 10
+        w.goodbye()
+        self.assertFalse(self.tick(w, 20, 1))
+        self.assertFalse(self.tick(w, 500, 1))
+
+    def test_a_silent_drop_waits_much_longer(self):
+        w = self.watch()
+        self.tick(w, 0, 1)
+        self.assertFalse(self.tick(w, 100, 0))        # no goodbye: sleep, crash, discarded tab
+        self.assertFalse(self.tick(w, 400, 0))
+        self.assertTrue(self.tick(w, 701, 0))
+
+    def test_waits_for_running_work_to_finish(self):
+        w = self.watch()
+        self.tick(w, 0, 1)
+        w.goodbye()
+        self.tick(w, 1, 0, busy=True)
+        self.assertFalse(self.tick(w, 60, 0, busy=True))   # a scan or generation is still going
+        self.assertTrue(self.tick(w, 61, 0))               # and then it quits
+
+    def test_an_old_goodbye_does_not_shorten_a_later_drop(self):
+        w = self.watch()
+        self.tick(w, 0, 2)
+        w.goodbye()                                    # one of two tabs closed
+        self.tick(w, 5, 1)
+        self.tick(w, 100, 1)                           # goodbye now stale
+        self.assertFalse(self.tick(w, 1000, 0))        # the other tab drops silently later
+        self.assertFalse(self.tick(w, 1020, 0))
+
+
+class TestForgeEngines(LibraryFixture):
+    """Several Forge installs side by side (Forge and Forge Neo)."""
+
+    def make_forge(self, name, bat=None, anima=False):
+        folder = Path(self._tmp.name) / name
+        (folder / "modules").mkdir(parents=True)
+        (folder / "launch.py").write_text("", encoding="utf-8")
+        (folder / "venv" / "Scripts").mkdir(parents=True)
+        (folder / "venv" / "Scripts" / "python.exe").write_bytes(b"")
+        (folder / "venv" / "bin").mkdir(parents=True)
+        (folder / "venv" / "bin" / "python").write_bytes(b"")
+        if anima:
+            (folder / "backend" / "nn").mkdir(parents=True)
+            (folder / "backend" / "nn" / "anima.py").write_text("", encoding="utf-8")
+        if bat is not None:
+            (folder / "webui-user.bat").write_text(bat, encoding="utf-8")
+        return folder
+
+    NEO_BAT = (
+        "@echo off\r\n"
+        "set COMMANDLINE_ARGS=--uv --port 7861 ^\r\n"
+        ' --ckpt-dirs "E:\\SD\\webui-forge\\models\\Stable-diffusion" ^\r\n'
+        " --listen --server-name 0.0.0.0 --cuda-malloc\r\n"
+        "set COMMANDLINE_ARGS=%COMMANDLINE_ARGS% --api-auth user:pass --pin-shared-memory\r\n"
+        "call webui.bat\r\n"
+    )
+
+    def test_bat_options_are_read_with_continuations_and_quotes(self):
+        from atlas import forge
+        folder = self.make_forge("forge-neo", self.NEO_BAT)
+        self.assertEqual(forge.bat_args(folder), [
+            "--uv", "--port", "7861", "--ckpt-dirs", "E:\\SD\\webui-forge\\models\\Stable-diffusion",
+            "--listen", "--server-name", "0.0.0.0", "--cuda-malloc",
+            "--api-auth", "user:pass", "--pin-shared-memory"])
+
+    def test_options_atlas_controls_are_dropped_with_their_values(self):
+        from atlas import forge
+        folder = self.make_forge("forge-neo", self.NEO_BAT)
+        self.assertEqual(forge._safe_args(forge.bat_args(folder)), [
+            "--ckpt-dirs", "E:\\SD\\webui-forge\\models\\Stable-diffusion",
+            "--cuda-malloc", "--pin-shared-memory"])
+
+    def test_extra_options_keep_their_values(self):
+        from atlas import forge
+        tokens = forge.split_args('--lora-dirs "D:\\My LoRAs" --port=9999 --cuda-malloc')
+        self.assertEqual(forge._safe_args(tokens), ["--lora-dirs", "D:\\My LoRAs", "--cuda-malloc"])
+
+    def test_installs_next_to_each_other_are_found_and_switchable(self):
+        from atlas import forge
+        forge_dir = self.make_forge("webui-forge")
+        neo = self.make_forge("forge-neo", self.NEO_BAT, anima=True)
+        config.set_many({"forge_dir": str(forge_dir)})
+        found = {e["name"]: e for e in forge.engines()}
+        self.assertEqual(set(found), {"webui-forge", "forge-neo"})
+        self.assertTrue(found["webui-forge"]["current"])
+        self.assertEqual(found["forge-neo"]["port"], 7861)
+        self.assertTrue(found["forge-neo"]["anima"])
+        self.assertFalse(found["webui-forge"]["anima"])
+
+        forge.select_engine(str(neo))
+        self.assertEqual(config.get("forge_dir"), str(neo))
+        self.assertEqual(config.get("forge_url"), "http://127.0.0.1:7861")
+        with self.assertRaises(forge.ForgeError):
+            forge.select_engine(r"C:\Windows")
+
+    def test_pictures_are_saved_the_way_forge_saves_them(self):
+        import base64
+        from datetime import datetime
+        from atlas import forge
+        neo = self.make_forge("forge-neo", self.NEO_BAT, anima=True)
+        config.set_many({"forge_dir": str(neo)})
+        self.assertEqual(forge.output_dir(), neo / "outputs")
+        today = datetime.now().strftime("%Y-%m-%d")
+        day = neo / "outputs" / "txt2img-images" / today
+        day.mkdir(parents=True)
+        (day / "00041-123.png").write_bytes(b"x")              # made in Forge's own page
+        (day / "notes.txt").write_text("", encoding="utf-8")
+        png = base64.b64encode(_tiny_png()).decode()
+
+        first = forge._save_image(png, "a, b\nSteps: 1, Sampler: x, Seed: 9", 9)
+        second = forge._save_image(png, "", 10, "img2img")
+
+        self.assertEqual(first, f"txt2img-images/{today}/00042-9.png")      # Forge's numbering
+        self.assertEqual(second, f"img2img-images/{today}/00000-10.png")
+        paths = [h["path"] for h in forge.history()]
+        self.assertIn(first, paths)
+        self.assertIn(second, paths)
+        self.assertIn(f"txt2img-images/{today}/00041-123.png", paths)       # Forge's own show too
+
+    def test_neo_launch_gets_its_model_folders_but_stays_local(self):
+        import subprocess
+        from unittest import mock
+        from atlas import forge
+        neo = self.make_forge("forge-neo", self.NEO_BAT, anima=True)
+        config.set_many({"forge_dir": str(neo), "forge_url": "http://127.0.0.1:7861"})
+        saved = forge._proc
+        forge._proc = None
+        fake = mock.MagicMock()
+        fake.poll.return_value = None
+        try:
+            with mock.patch.object(subprocess, "Popen", return_value=fake) as popen, \
+                    mock.patch.object(forge, "_tie_to_atlas"), \
+                    mock.patch.object(forge, "status", return_value={"online": False}):
+                forge.launch()
+            args = popen.call_args.args[0]
+        finally:
+            forge._proc = saved
+        self.assertIn("--ckpt-dirs", args)
+        self.assertNotIn("--listen", args)
+        self.assertNotIn("--uv", args)
+        self.assertNotIn("0.0.0.0", args)
+        self.assertNotIn("user:pass", args)
+        self.assertEqual(args.count("--port"), 1)
+        self.assertEqual(args[args.index("--port") + 1], "7861")
+        self.assertEqual(args[args.index("--server-name") + 1], "127.0.0.1")
+
+    def test_modules_are_always_sent_when_given(self):
+        from atlas import forge
+        anima = forge.build_payload({"prompt": "x", "modules": [
+            "anima_baseV10_txt.safetensors", "qwen_image_vae.safetensors"]})
+        self.assertEqual(anima["override_settings"]["forge_additional_modules"],
+                         ["anima_baseV10_txt.safetensors", "qwen_image_vae.safetensors"])
+        sdxl = forge.build_payload({"prompt": "x", "modules": []})
+        self.assertEqual(sdxl["override_settings"]["forge_additional_modules"], [])
+        self.assertNotIn("forge_additional_modules", forge.build_payload({"prompt": "x"})["override_settings"])
+        for bad in (["../../x"], ["C:\\x.safetensors"], "a", [1]):
+            with self.assertRaises(forge.ForgeError):
+                forge.build_payload({"prompt": "x", "modules": bad})
+
+
+class TestForgeIndicator(LibraryFixture):
+    """What the status-bar indicator is told while Forge starts."""
+
+    def setUp(self):
+        super().setUp()
+        from atlas import forge, server
+        config.set_many({"forge_url": f"http://127.0.0.1:{server.find_port(48010)}"})
+        self.log = Path(self._tmp.name) / "forge.log"
+        self.log.write_text("old run\nStartup time: 26.0s\n", encoding="utf-8")
+        self._saved = (forge._proc, dict(forge._launch_info))
+        forge._launch_info.clear()
+        forge._launch_info.update(log=str(self.log), log_start=self.log.stat().st_size, started_at=1.0)
+
+    def tearDown(self):
+        from atlas import forge
+        forge._proc, info = self._saved
+        forge._launch_info.clear()
+        forge._launch_info.update(info)
+        super().tearDown()
+
+    def append(self, text):
+        with open(self.log, "a", encoding="utf-8") as handle:
+            handle.write(text + "\n")
+
+    def test_stage_follows_this_launch_only(self):
+        from atlas import forge
+        self.assertEqual(forge._stage(), "Starting")          # the old run's lines are ignored
+        self.append("Python 3.10.11 (tags/v3.10.11)")
+        self.assertEqual(forge._stage(), "Checking the environment")
+        self.append("Collecting ultralytics>=8.3.75")
+        self.assertEqual(forge._stage(), "Installing packages")
+        self.append("Launching API server with arguments: --api")
+        self.append("pytorch version: 2.3.1+cu121")
+        self.assertEqual(forge._stage(), "Loading PyTorch")
+        self.append("[-] ADetailer initialized. version: 26.2.0")
+        self.assertEqual(forge._stage(), "Loading extensions")
+        self.append("Startup time: 26.0s (prepare environment: 3.6s)")
+        self.assertEqual(forge._stage(), "Almost ready")
+
+    def test_a_forge_that_died_while_starting_is_reported(self):
+        import subprocess
+        from atlas import forge
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        forge._proc = dead
+        info = forge.watch_status()
+        self.assertFalse(info["online"])
+        self.assertEqual(info["reason"], "exited")
+        self.assertIn(str(self.log), info["error"])
+
+    def test_monitor_publishes_changes_not_every_poll(self):
+        import threading
+        from atlas import events, forge
+        sub = events.BROKER.subscribe()
+        stop = threading.Event()
+        try:
+            thread = threading.Thread(target=forge.monitor, args=(stop,), daemon=True)
+            thread.start()
+            first = sub.get(timeout=5)
+            self.assertEqual(first["kind"], "forge")
+            self.assertFalse(first["data"]["online"])
+            self.assertEqual(forge.LAST_STATUS["reason"], first["data"]["reason"])
+        finally:
+            stop.set()
+            thread.join(timeout=5)
+            events.BROKER.unsubscribe(sub)
+        self.assertTrue(sub.empty(), "an unchanged status was published again")
+
+    def test_forge_is_launched_with_utf8_output(self):
+        import subprocess
+        from unittest import mock
+        from atlas import forge
+        root = self.root.parent
+        (root / "launch.py").write_text("", encoding="utf-8")
+        (root / "modules").mkdir()
+        (root / "venv" / "Scripts").mkdir(parents=True)
+        (root / "venv" / "Scripts" / "python.exe").write_bytes(b"")
+        (root / "venv" / "bin").mkdir(parents=True)
+        (root / "venv" / "bin" / "python").write_bytes(b"")
+        forge._proc = None
+        fake = mock.MagicMock()
+        fake.poll.return_value = None
+        fake.pid = 0
+        with mock.patch.object(subprocess, "Popen", return_value=fake) as popen, \
+                mock.patch.object(forge, "_tie_to_atlas"):
+            forge.launch()
+        env = popen.call_args.kwargs["env"]
+        self.assertEqual(env["PYTHONIOENCODING"], "utf-8")
+        args = popen.call_args.args[0]
+        self.assertIn("--server-name", args)
+        self.assertEqual(args[args.index("--server-name") + 1], "127.0.0.1")
+
+
+class TestForgeAutostart(LibraryFixture):
+
+    def setUp(self):
+        super().setUp()
+        from atlas import server
+        config.set_many({"forge_url": f"http://127.0.0.1:{server.find_port(47950)}",
+                         "mode": "webui"})
+
+    def test_switched_off_does_nothing(self):
+        from atlas import forge
+        config.set_many({"forge_autostart": False})
+        self.assertEqual(forge.autostart(), "off")
+
+    def test_on_by_default_but_needs_a_forge_folder(self):
+        from atlas import forge
+        self.assertTrue(config.get("forge_autostart"))
+        self.assertEqual(forge.autostart(), "folder unknown")
+
+    def test_a_running_forge_is_left_alone(self):
+        from atlas import forge
+        fake = _FakeForge()
+        try:
+            config.set_many({"forge_url": f"http://127.0.0.1:{fake.port}"})
+            self.assertEqual(forge.autostart(), "already running")
+            self.assertIsNone(forge._proc)
+        finally:
+            fake.close()
+
+    @unittest.skipUnless(sys.platform == "win32", "job objects are Windows-only")
+    def test_forge_dies_with_atlas_however_atlas_exits(self):
+        import subprocess
+        import time
+        script = (
+            "import subprocess, sys; sys.path.insert(0, sys.argv[1]);"
+            "from atlas import forge;"
+            "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],"
+            " stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL);"
+            "forge._tie_to_atlas(c); print(c.pid, flush=True);"
+            "import os; os._exit(0)"          # no cleanup runs, like closing the window
+        )
+        out = subprocess.run([sys.executable, "-c", script, str(ROOT)],
+                             capture_output=True, text=True, timeout=30)
+        pid = int(out.stdout.strip())
+        deadline = time.time() + 10
+        alive = True
+        while time.time() < deadline:
+            probe = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+                                   capture_output=True, text=True)
+            alive = str(pid) in probe.stdout
+            if not alive:
+                break
+            time.sleep(0.2)
+        self.assertFalse(alive, "child outlived its parent")
+
+
+class _FakeForge:
+    """Just enough of /sdapi/v1 to drive a generation end to end."""
+
+    def __init__(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        fake = self
+        self.payloads = []
+        self.endpoints = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _json(self, payload):
+                body = json.dumps(payload).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                if self.path.startswith("/sdapi/v1/options"):
+                    self._json({"sd_model_checkpoint": "model.safetensors", "CLIP_stop_at_last_layers": 2})
+                elif self.path.startswith("/sdapi/v1/progress"):
+                    self._json({"progress": 0.5, "eta_relative": 1.0, "state": {}, "current_image": None})
+                else:
+                    self.send_error(404)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                payload = json.loads(self.rfile.read(length) or b"{}")
+                if self.path in ("/sdapi/v1/txt2img", "/sdapi/v1/img2img"):
+                    fake.payloads.append(payload)
+                    fake.endpoints.append(self.path)
+                    import base64
+                    image = base64.b64encode(_tiny_png()).decode()
+                    info = {"seed": 77, "all_seeds": [77], "infotexts": [INFOTEXT]}
+                    self._json({"images": [image], "info": json.dumps(info)})
+                elif self.path == "/sdapi/v1/extra-single-image":
+                    fake.payloads.append(payload)
+                    fake.endpoints.append(self.path)
+                    import base64
+                    self._json({"image": base64.b64encode(_tiny_png()).decode(), "html_info": ""})
+                elif self.path == "/sdapi/v1/interrupt":
+                    self._json({})
+                else:
+                    self.send_error(404)
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.httpd.server_address[1]
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class TestGenerateFlow(LibraryFixture):
+
+    def setUp(self):
+        super().setUp()
+        self.fake = _FakeForge()
+        config.set_many({"forge_url": f"http://127.0.0.1:{self.fake.port}",
+                         "generation_folder": str(Path(self._tmp.name) / "out")})
+
+    def tearDown(self):
+        self.fake.close()
+        super().tearDown()
+
+    def _req(self, method, segments, body=None, query_params=None):
+        from atlas import api
+        return api.Request(method, "/" + "/".join(segments), query_params or {}, body or {}, segments)
+
+    def _wait_idle(self):
+        import time
+        from atlas import forge
+        deadline = time.time() + 10
+        while forge.state().get("running") and time.time() < deadline:
+            time.sleep(0.05)
+        return forge.state()
+
+    def test_generation_is_saved_with_settings_and_counts_as_a_use(self):
+        from atlas import api, forge
+        self.make_model("Anime/SousouNoFrieren_Frieren_IlluXL.safetensors")
+        self.rescan()
+        fid = self.conn.execute("SELECT id FROM model_file").fetchone()["id"]
+
+        api.generate_start(self._req("POST", ["api", "generate"], {
+            "prompt": "1girl", "loras": [{"id": fid, "name": "SousouNoFrieren_Frieren_IlluXL", "weight": 0.9}],
+        }))
+        state = self._wait_idle()
+
+        self.assertEqual(state["error"], "")
+        self.assertEqual(len(state["images"]), 1)
+        self.assertIn("<lora:SousouNoFrieren_Frieren_IlluXL:0.9>", self.fake.payloads[0]["prompt"])
+        saved = forge.output_dir() / state["images"][0]
+        self.assertTrue(saved.name.endswith("-77.png"))
+        self.assertEqual(forge.read_png_text(saved.read_bytes())["parameters"], INFOTEXT)
+        count = self.conn.execute("SELECT use_count FROM user_data WHERE file_id=?", (fid,)).fetchone()
+        self.assertEqual(count["use_count"], 1)
+
+        listing = api.generate_state(self._req("GET", ["api", "generate"]))
+        self.assertEqual([h["path"] for h in listing["history"]], state["images"])
+
+    def test_pnginfo_links_loras_to_the_library(self):
+        import base64
+        from atlas import api, forge
+        self.make_model("Anime/SousouNoFrieren_Frieren_IlluXL.safetensors")
+        self.rescan()
+        png = forge.add_png_text(_tiny_png(), "parameters", INFOTEXT)
+        result = api.pnginfo(self._req("POST", ["api", "pnginfo"],
+                                       {"data": "data:image/png;base64," + base64.b64encode(png).decode()}))
+        self.assertEqual(result["parsed"]["params"]["Seed"], "4404")
+        self.assertEqual(len(result["loras"]), 1)
+        self.assertEqual(result["loras"][0]["model"]["filename"], "SousouNoFrieren_Frieren_IlluXL.safetensors")
+
+    def test_pnginfo_path_cannot_leave_the_generation_folder(self):
+        from atlas import api
+        secret = Path(self._tmp.name) / "secret.png"
+        secret.write_bytes(_tiny_png({"parameters": "x"}))
+        with self.assertRaises(api.ApiError) as ctx:
+            api.pnginfo(self._req("POST", ["api", "pnginfo"], {"path": "../secret.png"}))
+        self.assertEqual(ctx.exception.status, 404)
+
+    def test_img2img_sends_the_chosen_picture(self):
+        import base64
+        from atlas import forge
+        day = forge.output_dir() / "2026-01-01"
+        day.mkdir(parents=True)
+        (day / "00000-1.png").write_bytes(_tiny_png())
+        forge.start({"prompt": "x", "init_image": {"path": "2026-01-01/00000-1.png"},
+                     "denoising_strength": 0.5})
+        state = self._wait_idle()
+        self.assertEqual(state["error"], "")
+        self.assertEqual(self.fake.endpoints[-1], "/sdapi/v1/img2img")
+        sent = base64.b64decode(self.fake.payloads[-1]["init_images"][0])
+        self.assertEqual(sent, _tiny_png())
+
+    def test_inpaint_sends_the_mask_and_its_options(self):
+        import base64
+        from atlas import forge
+        pic = "data:image/png;base64," + base64.b64encode(_tiny_png()).decode()
+        mask = base64.b64encode(_tiny_png({"m": "1"})).decode()
+        forge.start({"prompt": "x", "tool": "inpaint", "init_image": {"data": pic},
+                     "mask": {"data": mask}, "mask_blur": 8, "inpainting_fill": 2,
+                     "inpaint_full_res": True, "inpaint_full_res_padding": 48,
+                     "inpainting_mask_invert": True, "width": 3000, "height": 1000})
+        state = self._wait_idle()
+        self.assertEqual(state["error"], "")
+        sent = self.fake.payloads[-1]
+        self.assertEqual(self.fake.endpoints[-1], "/sdapi/v1/img2img")
+        self.assertEqual(base64.b64decode(sent["mask"]), _tiny_png({"m": "1"}))
+        self.assertEqual((sent["mask_blur"], sent["inpainting_fill"], sent["inpaint_full_res"],
+                          sent["inpaint_full_res_padding"], sent["inpainting_mask_invert"]),
+                         (8, 2, True, 48, 1))
+        self.assertEqual(sent["width"], 3000)              # a picture's own size, past 2048
+        with self.assertRaises(forge.ForgeError):
+            forge.build_payload({"prompt": "x", "init_image": {"data": pic}, "mask": {"data": mask},
+                                 "inpainting_fill": 7})
+
+    def test_plain_img2img_has_no_mask_fields(self):
+        from atlas import forge
+        body = forge.build_payload({"prompt": "x", "init_image": {"path": "a.png"}})
+        self.assertNotIn("mask_blur", body)
+
+    def test_upscale_goes_through_extras_and_keeps_the_settings(self):
+        import base64
+        from atlas import forge, genindex
+        day = forge.output_dir() / "txt2img-images" / "2026-01-01"
+        day.mkdir(parents=True)
+        (day / "00000-1.png").write_bytes(forge.add_png_text(_tiny_png(), "parameters", INFOTEXT))
+        forge.start({"tool": "upscale", "init_image": {"path": "txt2img-images/2026-01-01/00000-1.png"},
+                     "upscaler": "R-ESRGAN 4x+ Anime6B", "upscale_by": 2.5})
+        state = self._wait_idle()
+        self.assertEqual(state["error"], "")
+        sent = self.fake.payloads[-1]
+        self.assertEqual(self.fake.endpoints[-1], "/sdapi/v1/extra-single-image")
+        self.assertEqual((sent["upscaler_1"], sent["upscaling_resize"]), ("R-ESRGAN 4x+ Anime6B", 2.5))
+        self.assertNotIn("_infotext", sent)
+        self.assertEqual(state["images"], ["extras-images/00000.png"])   # flat, as Forge saves extras
+        text = forge.read_png_text((forge.output_dir() / state["images"][0]).read_bytes())["parameters"]
+        self.assertTrue(text.startswith(INFOTEXT))
+        self.assertIn("Postprocess upscaler: R-ESRGAN 4x+ Anime6B", text)
+        self.assertIn("extras-images/00000.png", [h["path"] for h in forge.history()])
+        # Still one picture of its LoRA, not two.
+        self.assertNotIn("extras-images/00000.png",
+                         {r["path"] for r in self.conn.execute("SELECT path FROM gen_image")})
+        # Upscaling the upscaled copy replaces the postprocess entries.
+        forge.start({"tool": "extras", "init_image": {"path": state["images"][0]},
+                     "upscaler": "4x-UltraSharp", "upscale_by": 2})
+        again = self._wait_idle()
+        text = forge.read_png_text((forge.output_dir() / again["images"][0]).read_bytes())["parameters"]
+        self.assertEqual(text.count("Postprocess upscaler:"), 1)
+        self.assertIn("Postprocess upscaler: 4x-UltraSharp", text)
+        with self.assertRaises(forge.ForgeError):
+            forge.start({"tool": "upscale", "init_image": {"path": "txt2img-images/2026-01-01/00000-1.png"},
+                         "upscaler": "None"})
+        with self.assertRaises(forge.ForgeError):
+            forge.start({"tool": "upscale", "init_image": {"path": "txt2img-images/2026-01-01/00000-1.png"},
+                         "upscaler": "x", "upscale_by": 9})
+
+    def test_extras_sizes_and_face_restore(self):
+        from atlas import forge
+        body = forge.build_extras({"resize": "to", "upscale_w": 3000, "upscale_h": 2000,
+                                   "upscale_crop": False, "upscaler": "4x-UltraSharp",
+                                   "upscaler_2": "R-ESRGAN 4x+", "upscaler_2_visibility": 0.3,
+                                   "codeformer_visibility": 0.8, "codeformer_weight": 0.2,
+                                   "upscale_first": True})
+        self.assertEqual((body["resize_mode"], body["upscaling_resize_w"], body["upscaling_resize_h"],
+                          body["upscaling_crop"], body["upscaler_2"], body["extras_upscaler_2_visibility"],
+                          body["codeformer_visibility"], body["upscale_first"]),
+                         (1, 3000, 2000, False, "R-ESRGAN 4x+", 0.3, 0.8, True))
+        self.assertIn("Postprocess upscale to: 3000x2000", forge._extras_infotext(body))
+        faces_only = forge.build_extras({"upscaler": "None", "gfpgan_visibility": 1})
+        self.assertEqual(forge._extras_infotext(faces_only), "GFPGAN visibility: 1")
+        with self.assertRaises(forge.ForgeError):
+            forge.build_extras({"upscaler": "None"})
+        with self.assertRaises(forge.ForgeError):
+            forge.build_extras({"upscaler": "x", "codeformer_weight": 2})
+
+    def test_img2img_resize_mode_passes_through(self):
+        from atlas import forge
+        body = forge.build_payload({"prompt": "x", "init_image": {"path": "a.png"}, "resize_mode": 2})
+        self.assertEqual(body["resize_mode"], 2)
+        with self.assertRaises(forge.ForgeError):
+            forge.build_payload({"prompt": "x", "init_image": {"path": "a.png"}, "resize_mode": 4})
+
+    def test_img2img_input_cannot_leave_the_generation_folder(self):
+        from atlas import forge
+        (Path(self._tmp.name) / "secret.png").write_bytes(_tiny_png())
+        with self.assertRaises(forge.ForgeError) as ctx:
+            forge.start({"prompt": "x", "init_image": {"path": "../secret.png"}})
+        self.assertEqual(ctx.exception.status, 404)
+
+    def test_result_becomes_the_cover_without_losing_the_old_preview(self):
+        from atlas import api, forge
+        model = self.make_model("Anime/Frieren.safetensors", preview=True)
+        self.rescan()
+        fid = self.conn.execute("SELECT id FROM model_file").fetchone()["id"]
+        day = forge.output_dir() / "2026-01-01"
+        day.mkdir(parents=True)
+        (day / "00000-1.png").write_bytes(_tiny_png({"parameters": "x"}))
+
+        result = api.set_cover(self._req("POST", ["api", "models", str(fid), "cover"],
+                                         {"path": "2026-01-01/00000-1.png"}))
+
+        self.assertTrue(model.with_suffix(".png").is_file())          # old preview kept
+        self.assertTrue(result["preview"].startswith("Anime/Frieren.atlas-"))
+        self.assertEqual(result["model"]["preview"], result["preview"])
+        self.assertEqual(result["model"]["preview_count"], 2)
+
+    def test_stop_without_server_kill_leaves_forge_alone(self):
+        from atlas import forge
+        result = forge.stop()          # the fake has no /sdapi/v1/server-kill route
+        self.assertFalse(result["stopped"])
+        self.assertIn("Close its own window", result["message"])
+
+    def test_second_generation_while_running_is_refused(self):
+        from atlas import forge
+        with forge._state_lock:
+            forge._state.update(running=True)
+        try:
+            with self.assertRaises(forge.ForgeError) as ctx:
+                forge.start({"prompt": "x"})
+            self.assertEqual(ctx.exception.status, 409)
+        finally:
+            with forge._state_lock:
+                forge._state.update(running=False)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class TestPicturesPerLora(LibraryFixture):
+    """Your generated pictures, counted and listed per LoRA."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.out = Path(self._tmp.name) / "outputs"
+        config.set_many({"generation_folder": str(self.out)})
+
+    def picture(self, rel: str, infotext: str | None) -> Path:
+        path = self.out / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        from atlas import forge
+        data = _tiny_png()
+        path.write_bytes(forge.add_png_text(data, "parameters", infotext) if infotext else data)
+        return path
+
+    def test_names_come_from_prompt_tags_and_lora_hashes(self):
+        from atlas import genindex
+        names = genindex.lora_names(INFOTEXT.replace(
+            '"SousouNoFrieren_Frieren_IlluXL: 44b98bbd3e26"',
+            '"SousouNoFrieren_Frieren_IlluXL: 44b98bbd3e26, detail_slider: 0123456789ab"'))
+        self.assertEqual(names, {"SousouNoFrieren_Frieren_IlluXL", "detail_slider"})
+        self.assertEqual(genindex.lora_names(""), set())
+
+    def test_header_reader_matches_the_full_reader(self):
+        from atlas import forge, genindex
+        path = self.picture("txt2img-images/2026-11-27/00001-1.png", INFOTEXT)
+        self.assertEqual(genindex.read_png_text_file(path),
+                         forge.read_png_text(path.read_bytes()))
+        itxt = self.out / "itxt.png"
+        itxt.write_bytes(forge.add_png_text(_tiny_png(), "parameters", "ünïcode <lora:x:1>"))
+        self.assertEqual(genindex.read_png_text_file(itxt)["parameters"], "ünïcode <lora:x:1>")
+
+    def test_cards_and_detail_count_the_pictures_that_used_a_lora(self):
+        from atlas import genindex
+        self.make_model("chars/SousouNoFrieren_Frieren_IlluXL.safetensors")
+        self.make_model("chars/unused.safetensors")
+        self.rescan()
+        self.picture("txt2img-images/2026-11-26/00001-1.png", INFOTEXT)
+        self.picture("img2img-images/2026-11-27/00000-2.png",
+                     INFOTEXT.replace("<lora:SousouNoFrieren_Frieren_IlluXL:0.9>",
+                                      "<lora:sousounofrieren_frieren_illuxl:0.7>"))
+        self.picture("txt2img-images/2026-11-27/00002-3.png", "plain prompt\nSteps: 1, Seed: 3, Size: 1x1")
+        self.picture("txt2img-images/2026-11-27/00003-4.png", None)
+        self.picture("extras-images/00000.png", INFOTEXT)          # not a generation folder
+        self.assertEqual(genindex.refresh(self.conn), {"added": 4, "removed": 0})
+
+        cards = {m["filename"]: m for m in query.list_models(self.conn, {})["items"]}
+        self.assertEqual(cards["SousouNoFrieren_Frieren_IlluXL.safetensors"]["image_count"], 2)
+        self.assertEqual(cards["unused.safetensors"]["image_count"], 0)
+        detail = query.get_model(self.conn, cards["SousouNoFrieren_Frieren_IlluXL.safetensors"]["id"])
+        self.assertEqual(detail["image_count"], 2)
+        self.assertEqual({p["path"] for p in detail["images"]},
+                         {"txt2img-images/2026-11-26/00001-1.png",
+                          "img2img-images/2026-11-27/00000-2.png"})
+
+    def test_refresh_reads_only_new_files_and_forgets_deleted_ones(self):
+        from atlas import genindex
+        from unittest import mock
+        first = self.picture("txt2img-images/2026-11-27/00001-1.png", INFOTEXT)
+        genindex.refresh(self.conn)
+        with mock.patch.object(genindex, "read_png_text_file",
+                               wraps=genindex.read_png_text_file) as reader:
+            self.assertEqual(genindex.refresh(self.conn), {"added": 0, "removed": 0})
+            self.assertEqual(reader.call_count, 0)
+            self.picture("txt2img-images/2026-11-27/00002-2.png", INFOTEXT)
+            first.unlink()
+            self.assertEqual(genindex.refresh(self.conn), {"added": 1, "removed": 1})
+            self.assertEqual(reader.call_count, 1)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM gen_image_lora").fetchone()[0], 1)
+
+    def test_another_outputs_folder_starts_the_index_over(self):
+        from atlas import genindex
+        self.picture("txt2img-images/2026-11-27/00001-1.png", INFOTEXT)
+        genindex.refresh(self.conn)
+        other = Path(self._tmp.name) / "other-outputs"
+        other.mkdir()
+        config.set_many({"generation_folder": str(other)})
+        self.assertEqual(genindex.refresh(self.conn), {"added": 0, "removed": 0})
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM gen_image").fetchone()[0], 0)
+
+    def test_a_renamed_lora_keeps_its_pictures(self):
+        from atlas import genindex
+        self.picture("txt2img-images/2026-11-27/00001-1.png", INFOTEXT)
+        genindex.refresh(self.conn)
+        genindex.renamed(self.conn, "SousouNoFrieren_Frieren_IlluXL", "frieren")
+        self.assertEqual(genindex.images_for(self.conn, "Frieren")[0], 1)
+        self.assertEqual(genindex.images_for(self.conn, "SousouNoFrieren_Frieren_IlluXL")[0], 0)
+
+    def test_every_picture_of_a_lora_can_be_paged_through(self):
+        from atlas import api, genindex
+        self.make_model("chars/SousouNoFrieren_Frieren_IlluXL.safetensors")
+        self.rescan()
+        for i in range(15):
+            self.picture(f"txt2img-images/2026-11-27/{i:05d}-{i}.png", INFOTEXT)
+        genindex.refresh(self.conn)
+        fid = self.conn.execute("SELECT id FROM model_file").fetchone()[0]
+
+        def call(query):
+            segments = ["api", "models", str(fid), "pictures"]
+            return api.model_pictures(api.Request("GET", "/" + "/".join(segments), query, {}, segments))
+
+        everything = call({})
+        self.assertEqual(everything["total"], 15)
+        self.assertEqual(len(everything["images"]), 15)
+        self.assertEqual(len(query.get_model(self.conn, fid)["images"]), 5)    # the panel's one row
+        page = call({"offset": "10", "limit": "10"})
+        self.assertEqual([p["path"] for p in page["images"]],
+                         [p["path"] for p in everything["images"][10:]])
+        with self.assertRaises(api.ApiError):
+            call({"limit": "lots"})
+
+    def test_missing_thumbnails_are_made_in_the_background(self):
+        import threading
+        from atlas import genindex, thumbnails
+        if not thumbnails.available():
+            self.skipTest("Pillow not installed")
+        self.picture("txt2img-images/2026-11-27/00001-1.png", INFOTEXT)
+        self.picture("txt2img-images/2026-11-27/00002-2.png", INFOTEXT)
+        genindex.refresh(self.conn)
+        stop = threading.Event()
+        self.assertEqual(genindex.warm_thumbnails(stop, pause=0), 2)
+        self.assertEqual(genindex.warm_thumbnails(stop, pause=0), 0)      # cached now
+
+
+
+class TestWebuiSetup(LibraryFixture):
+    """First run asks gallery-only or gallery + generation; a WebUI brings its folders."""
+
+    def make_webui(self, name, bat="", settings=None, neo=False):
+        folder = Path(self._tmp.name) / name
+        (folder / "modules").mkdir(parents=True)
+        (folder / "launch.py").write_text("", encoding="utf-8")
+        if neo:
+            (folder / "backend" / "nn").mkdir(parents=True)
+            (folder / "backend" / "nn" / "anima.py").write_text("", encoding="utf-8")
+        if bat:
+            (folder / "webui-user.bat").write_text(bat, encoding="utf-8")
+        if settings is not None:
+            (folder / "config.json").write_text(json.dumps(settings), encoding="utf-8")
+        return folder
+
+    def test_defaults_are_the_webui_own_folders(self):
+        from atlas import forge
+        ui = self.make_webui("forge-neo", neo=True)
+        layout = forge.webui_layout(ui)
+        self.assertEqual(layout["kind"], "Forge Neo")
+        self.assertEqual(Path(layout["lora_dir"]), ui / "models" / "Lora")
+        self.assertEqual([Path(p) for p in layout["checkpoint_dirs"]], [ui / "models" / "Stable-diffusion"])
+        self.assertEqual(Path(layout["outputs"]["txt2img"]), ui / "outputs" / "txt2img-images")
+        self.assertEqual(layout["port"], 7860)
+
+    def test_launch_options_and_saved_settings_are_followed(self):
+        from atlas import forge
+        shared = Path(self._tmp.name) / "shared"
+        ui = self.make_webui(
+            "webui",
+            bat=f'set COMMANDLINE_ARGS=--port 7861 --lora-dir "{shared / "Lora"}" '
+                '--ckpt-dirs D:\\ckpt-a models\\more --xformers\r\n',
+            settings={"outdir_txt2img_samples": "pics/t2i",
+                      "outdir_img2img_samples": str(shared / "i2i")})
+        layout = forge.webui_layout(ui)
+        self.assertEqual(Path(layout["lora_dir"]), shared / "Lora")
+        self.assertEqual(layout["checkpoint_dirs"][:2], ["D:\\ckpt-a", str(ui / "models\\more")])
+        self.assertEqual(Path(layout["outputs"]["txt2img"]), ui / "pics" / "t2i")
+        self.assertEqual(Path(layout["outputs"]["img2img"]), shared / "i2i")
+        self.assertEqual(layout["port"], 7861)
+
+    def test_linux_launch_options_are_read_too(self):
+        from atlas import forge
+        ui = self.make_webui("sd")
+        lora = (Path(self._tmp.name) / "data" / "lora").as_posix()
+        (ui / "webui-user.sh").write_text(
+            f'#!/bin/bash\nexport COMMANDLINE_ARGS="--port 7870 --lora-dir {lora}"\n',
+            encoding="utf-8")
+        layout = forge.webui_layout(ui)
+        self.assertEqual(layout["port"], 7870)
+        self.assertEqual(Path(layout["lora_dir"]), Path(lora))
+
+    def test_choosing_a_webui_makes_its_lora_folder_the_library(self):
+        from atlas import forge
+        ui = self.make_webui("forge", bat="set COMMANDLINE_ARGS=--port 7862\r\n")
+        result = forge.use_webui(ui)
+        self.assertEqual(config.library_root(), ui / "models" / "Lora")
+        self.assertTrue(config.library_root().is_dir())       # created for a fresh install
+        self.assertEqual(config.get("forge_url"), "http://127.0.0.1:7862")
+        self.assertEqual(forge.app_mode(), "webui")
+        self.assertTrue(result["library_changed"])
+        with self.assertRaises(forge.ForgeError):
+            forge.use_webui(Path(self._tmp.name) / "lora")      # just a LoRA folder
+
+    def test_pictures_go_where_the_webui_saves_them(self):
+        import base64
+        from atlas import forge
+        ui = self.make_webui("forge", settings={"outdir_txt2img_samples": "my-pics"})
+        forge.use_webui(ui)
+        png = base64.b64encode(_tiny_png()).decode()
+        saved = forge._save_image(png, "", 5)
+        self.assertTrue(saved.startswith("my-pics/"))
+        self.assertTrue((ui / saved).is_file())
+        self.assertIn(saved, [h["path"] for h in forge.history()])
+
+    def test_mode_is_inferred_for_older_setups_and_gallery_never_starts_forge(self):
+        from atlas import forge
+        self.assertEqual(forge.app_mode(), "gallery")          # no WebUI around this library
+        config.set_many({"mode": "gallery", "forge_autostart": True})
+        self.assertEqual(forge.autostart(), "off")
+
+    def test_settings_switching_webui_reports_a_moved_library(self):
+        from atlas import api
+        ui = self.make_webui("neo", neo=True)
+        segs = ["api", "settings"]
+        res = api.update_settings(api.Request("POST", "/api/settings", {}, {"forge_dir": str(ui)}, segs))
+        self.assertTrue(res["library_changed"])
+        self.assertEqual(config.library_root(), ui / "models" / "Lora")
+        with self.assertRaises(api.ApiError):
+            api.update_settings(api.Request("POST", "/api/settings", {}, {"mode": "both"}, segs))
+
+    def test_webuis_are_found_in_usual_places(self):
+        from unittest import mock
+        from atlas import onboarding
+        base = Path(self._tmp.name) / "drive"
+        neo = base / "SD" / "forge-neo"
+        sm = base / "StabilityMatrix" / "Data" / "Packages" / "reforge"
+        for folder in (neo, sm):
+            (folder / "modules").mkdir(parents=True)
+            (folder / "launch.py").write_text("", encoding="utf-8")
+        (neo / "models" / "Lora").mkdir(parents=True)
+        (neo / "models" / "Lora" / "a.safetensors").write_bytes(b"x")
+        (base / "Windows" / "fake").mkdir(parents=True)
+        with mock.patch.object(onboarding, "candidate_roots", return_value=[base]):
+            found = onboarding.discover_webuis()
+        self.assertEqual([Path(f["dir"]) for f in found], [neo, sm])   # most LoRAs first
+        self.assertEqual(found[0]["models"], 1)
