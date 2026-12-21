@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from . import backup, config, db, events, hashing, providers, query, tasks, thumbnails
+from . import backup, config, db, events, forge, hashing, providers, query, tasks, thumbnails
 from .jobs import QUEUE
 
 
@@ -80,6 +80,7 @@ def bootstrap(req: Request) -> dict[str, Any]:
         "stats": query.stats(conn),
         "facets": query.facets(conn),
         "settings": config.public_settings(),
+        "mode": forge.app_mode(),
         "providers": providers.presentations(),
         "jobs": QUEUE.state(),
         "history": QUEUE.history(20),
@@ -388,8 +389,21 @@ def update_settings(req: Request) -> dict[str, Any]:
         "download_concurrency", "thumbnail_size", "thumbnail_quality", "page_size",
         "default_sort", "default_weight", "dry_run", "auto_scan_on_start",
         "scan_follow_symlinks", "library_root", "backup_folder",
+        "forge_url", "forge_dir", "forge_args", "generation_folder", "forge_autostart",
+        "exit_with_browser", "mode",
     }
     updates = {k: v for k, v in req.body.items() if k in writable}
+    if "mode" in updates and updates["mode"] not in ("gallery", "webui"):
+        raise ApiError(400, "mode is 'gallery' or 'webui'")
+    if updates.get("mode") == "gallery":
+        updates["forge_autostart"] = False
+    # A different WebUI folder brings its own LoRA folder, port and outputs.
+    new_dir = str(updates.pop("forge_dir", "") or "").strip()
+    library_changed = False
+    if new_dir and new_dir.lower() != str(config.get("forge_dir") or "").strip().lower():
+        layout = _forge(forge.use_webui, new_dir)
+        library_changed = layout["library_changed"]
+        updates.pop("forge_url", None)            # the WebUI's own port wins
 
     # Secrets take a separate, explicit path so they can never arrive as a
     # side effect of a general settings PATCH.
@@ -406,7 +420,20 @@ def update_settings(req: Request) -> dict[str, Any]:
     if updates:
         config.set_many(updates)
     events.publish("settings", config.public_settings())
-    return get_settings(req)
+    return {**get_settings(req), "library_changed": library_changed}
+
+
+def setup_webuis(req: Request) -> dict[str, Any]:
+    """WebUI installs found on this computer, for switching to gallery + generation."""
+    from . import onboarding
+    return {"webuis": onboarding.discover_webuis(), "current": str(config.get("forge_dir") or "")}
+
+
+def setup_webui(req: Request) -> dict[str, Any]:
+    """Use this WebUI: gallery + generation, its LoRA folder as the library."""
+    layout = _forge(forge.use_webui, str(req.param("dir", "") or ""))
+    events.publish("settings", config.public_settings())
+    return {"layout": layout, "library_changed": layout["library_changed"]}
 
 
 def browse_library_root(req: Request) -> dict[str, Any]:
@@ -792,6 +819,10 @@ def open_folder(req: Request) -> dict[str, Any]:
         raise ApiError(400, "path is required")
 
     allowed_roots = [backup.backup_folder().resolve()]
+    try:
+        allowed_roots.append(forge.output_dir().resolve())
+    except (forge.ForgeError, config.ConfigError, OSError):
+        pass
     library: Path | None = None
     try:
         library = config.library_root().resolve()
@@ -869,6 +900,153 @@ def restore_backup(req: Request) -> dict[str, Any]:
 # Routing
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Generate (through Forge) and PNG info
+# ---------------------------------------------------------------------------
+
+def _forge(fn, *args):
+    """Run a forge call, turning its errors into API errors."""
+    try:
+        return fn(*args)
+    except forge.ForgeError as exc:
+        raise ApiError(exc.status, str(exc)) from None
+
+
+def forge_status(req: Request) -> dict[str, Any]:
+    return forge.status()
+
+
+def forge_catalog(req: Request) -> dict[str, Any]:
+    return _forge(forge.catalog, req.bool_param("refresh"))
+
+
+def forge_engines(req: Request) -> dict[str, Any]:
+    return {"engines": forge.engines()}
+
+
+def forge_select_engine(req: Request) -> dict[str, Any]:
+    engine = _forge(forge.select_engine, str(req.param("dir", "") or ""))
+    events.publish("forge", forge.watch_status())
+    return {"engine": engine}
+
+
+def forge_launch(req: Request) -> dict[str, Any]:
+    return _forge(forge.launch)
+
+
+def forge_stop(req: Request) -> dict[str, Any]:
+    return _forge(forge.stop)
+
+
+def generate_start(req: Request) -> dict[str, Any]:
+    return _forge(forge.start, req.body)
+
+
+def generate_state(req: Request) -> dict[str, Any]:
+    try:
+        recent = forge.history(req.int_param("limit", 60) or 60)
+    except (forge.ForgeError, config.ConfigError, OSError):
+        recent = []
+    return {"state": forge.state(), "history": recent}
+
+
+def bye(req: Request) -> dict[str, Any]:
+    """A page is closing (sent from ``pagehide``). See lifecycle.py."""
+    from . import lifecycle
+    lifecycle.WATCH.goodbye()
+    # Writing to every stream makes a socket the browser already closed fail
+    # now, instead of at the next 15-second keepalive. Twice, because on
+    # Windows the first write to a closed socket still succeeds.
+    import threading
+    events.publish("ping", {})
+    threading.Timer(1.0, events.publish, args=("ping", {})).start()
+    return {"ok": True}
+
+
+def set_cover(req: Request) -> dict[str, Any]:
+    file_id = _segment_id(req, 2)
+    path = str(req.param("path", "") or "").strip()
+    if not path:
+        raise ApiError(400, "path is required")
+    preview = _forge(forge.set_cover, req.conn, file_id, path)
+    return {"ok": True, "preview": preview, "model": query.get_model(req.conn, file_id)}
+
+
+def model_pictures(req: Request) -> dict[str, Any]:
+    """Every picture you generated with this LoRA, newest first, a page at a time."""
+    from . import genindex
+    file_id = _segment_id(req, 2)
+    row = req.conn.execute("SELECT stem FROM model_file WHERE id=?", (file_id,)).fetchone()
+    if row is None:
+        raise ApiError(404, "no such model")
+    try:
+        limit = max(1, min(int(req.param("limit", 500) or 500), 1000))
+        offset = max(0, int(req.param("offset", 0) or 0))
+    except (TypeError, ValueError):
+        raise ApiError(400, "limit and offset must be numbers") from None
+    total, images = genindex.images_for(req.conn, row["stem"], limit, offset)
+    return {"total": total, "offset": offset, "images": images}
+
+
+def generate_interrupt(req: Request) -> dict[str, Any]:
+    return _forge(forge.interrupt)
+
+
+def pnginfo(req: Request) -> dict[str, Any]:
+    """Read the generation settings embedded in an image.
+
+    Takes either ``data`` (the image, base64 or a data: URL) or ``path`` (a
+    picture in the generation folder). LoRAs named in the prompt are matched
+    against the library, so the page can link straight to them.
+    """
+    import base64
+    import binascii
+
+    raw_path = str(req.param("path", "") or "").strip()
+    if raw_path:
+        target = _inside(forge.output_dir(), raw_path)
+        if target is None or not target.is_file():
+            raise ApiError(404, "No such image in the generation folder")
+        if target.suffix.lower() == ".png":
+            from . import genindex
+            texts = genindex.read_png_text_file(target)   # header only, not the pixels
+        else:
+            texts = forge.image_text(target.read_bytes())
+    else:
+        encoded = str(req.param("data", "") or "")
+        if not encoded:
+            raise ApiError(400, "Send an image as data or path")
+        try:
+            data = base64.b64decode(encoded.split(",", 1)[-1], validate=False)
+        except (binascii.Error, ValueError):
+            raise ApiError(400, "data is not valid base64") from None
+        texts = forge.image_text(data)
+
+    parameters = texts.get("parameters", "")
+    parsed = forge.parse_infotext(parameters) if parameters else None
+    matches = []
+    if parsed:
+        conn = req.conn
+        for lora in parsed["loras"]:
+            row = conn.execute(
+                "SELECT id FROM model_file WHERE present=1 AND lower(stem)=lower(?) "
+                "ORDER BY id LIMIT 1", (lora["name"],)).fetchone()
+            model = query.get_model(conn, row["id"]) if row else None
+            matches.append({**lora, "model": model and {
+                k: model.get(k) for k in ("id", "name", "filename", "preview", "base_model",
+                                          "trained_words", "personal_triggers", "weight",
+                                          "preferred_weight")
+            }})
+    others = {k: v for k, v in texts.items() if k != "parameters"}
+    return {"parameters": parameters, "parsed": parsed, "loras": matches, "other": others}
+
+
+def _inside(base: Path, relative: str) -> Path | None:
+    candidate = (base / relative).resolve()
+    base = base.resolve()
+    return candidate if base in candidate.parents else None
+
+
 def _segment_id(req: Request, index: int) -> int:
     try:
         return int(req.segments[index])
@@ -915,6 +1093,21 @@ ROUTES: list[tuple[str, tuple[str, ...], Handler]] = [
     ("DELETE", ("api", "models", "*"),               delete_model),
     ("POST",   ("api", "backups", "export"),         export_backup),
     ("POST",   ("api", "backups", "restore"),        restore_backup),
+    ("GET",    ("api", "forge", "status"),           forge_status),
+    ("GET",    ("api", "forge", "catalog"),          forge_catalog),
+    ("POST",   ("api", "forge", "launch"),           forge_launch),
+    ("GET",    ("api", "forge", "engines"),          forge_engines),
+    ("POST",   ("api", "forge", "engine"),           forge_select_engine),
+    ("POST",   ("api", "forge", "stop"),             forge_stop),
+    ("GET",    ("api", "generate"),                  generate_state),
+    ("POST",   ("api", "generate"),                  generate_start),
+    ("POST",   ("api", "generate", "interrupt"),     generate_interrupt),
+    ("POST",   ("api", "pnginfo"),                   pnginfo),
+    ("POST",   ("api", "models", "*", "cover"),      set_cover),
+    ("GET",    ("api", "models", "*", "pictures"),   model_pictures),
+    ("GET",    ("api", "setup", "webuis"),           setup_webuis),
+    ("POST",   ("api", "setup", "webui"),            setup_webui),
+    ("POST",   ("api", "bye"),                       bye),
 ]
 
 

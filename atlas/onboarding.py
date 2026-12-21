@@ -88,8 +88,73 @@ def discover(limit: int = 12) -> list[dict]:
             for layout in KNOWN_LAYOUTS:
                 consider(Path(entry.path) / layout)
 
+    # The LoRA folders of WebUIs further down (E:/SD/forge-neo/models/Lora),
+    # including ones moved elsewhere with --lora-dir.
+    for webui in discover_webuis(limit):
+        lora = Path(webui["lora_dir"])
+        if lora not in found and webui["models"]:
+            found[lora] = {"path": str(lora), "models": webui["models"], "bytes": webui["bytes"]}
+
     ranked = sorted(found.values(), key=lambda d: -d["models"])
     return ranked[:limit]
+
+
+# Folders never worth looking inside for a WebUI.
+_SKIP_DIRS = {"windows", "program files", "program files (x86)", "programdata",
+              "$recycle.bin", "system volume information", "appdata", "node_modules",
+              "library", "proc", "sys", "dev"}
+
+
+def discover_webuis(limit: int = 12) -> list[dict]:
+    """Look for Stable Diffusion WebUI installs (Forge, Forge Neo, reForge, A1111).
+
+    Two levels under the usual roots (E:/SD/forge-neo), plus the layouts of
+    Stability Matrix (Data/Packages/<name>) and Pinokio (api/<name>/app).
+    Only folder names and two marker files are checked, so it stays quick.
+    """
+    from . import forge
+
+    found: dict[str, Path] = {}
+
+    def consider(path: Path) -> None:
+        key = str(path).lower()
+        if key not in found and forge._is_forge(path):
+            found[key] = path
+
+    def subdirs(path: Path, cap: int) -> list[Path]:
+        try:
+            entries = list(os.scandir(path))[:cap]
+        except (OSError, PermissionError):
+            return []
+        out = []
+        for entry in entries:
+            name = entry.name
+            if name.startswith((".", "$")) or name.lower() in _SKIP_DIRS:
+                continue
+            try:
+                if entry.is_dir():
+                    out.append(Path(entry.path))
+            except OSError:
+                continue
+        return out
+
+    for root in candidate_roots():
+        for first in subdirs(root, 400):
+            consider(first)
+            for second in subdirs(first, 200):
+                consider(second)
+            for packages in (first / "Data" / "Packages", first / "api"):
+                for package in subdirs(packages, 100):
+                    consider(package)
+                    consider(package / "app")
+
+    out = []
+    for path in found.values():
+        layout = forge.webui_layout(path)
+        count, size = _count_models(Path(layout["lora_dir"]))
+        out.append({**layout, "models": count, "bytes": size})
+    out.sort(key=lambda d: -d["models"])
+    return out[:limit]
 
 
 def _count_models(path: Path, cap: int = 4000) -> tuple[int, int]:
@@ -164,11 +229,75 @@ def run_wizard() -> int:
     print(f"   Welcome to {config.APP_NAME}")
     print("  " + "─" * 58)
     print()
-    print("   This is a one-time setup. Three questions, then you're done.")
+    print("   This is a one-time setup. A few questions, then you're done.")
     print("   Nothing on disk is modified without asking.")
     print()
 
-    # 1. Where is the library?
+    # 0. Gallery only, or gallery + generating through a WebUI?
+    print("   How will you use it?")
+    print()
+    print("     1. Gallery + image generation")
+    print("        Point it at your Forge / Forge Neo / A1111 folder. It uses that")
+    print("        WebUI's LoRA, checkpoint and output folders, and starts it for you.")
+    print("     2. LoRA gallery only")
+    print("        Browse and organise a LoRA folder. No WebUI needed.")
+    print()
+    webui = _ask("   Which? [1-2, default 1] ", "1").strip() != "2"
+    print()
+    chosen = _choose_webui() if webui else _choose_lora_folder()
+    _finish_setup(chosen)
+    return 0
+
+
+def _choose_webui() -> Path:
+    """Find (or ask for) the WebUI folder, and take the library from it."""
+    from . import forge
+
+    print("   Looking for your WebUI...", end="", flush=True)
+    options = discover_webuis()
+    print(f" found {len(options)}." if options else " none found.")
+    print()
+    layout = None
+    if options:
+        for i, entry in enumerate(options, start=1):
+            print(f"     {i}. {entry['kind']}: {entry['dir']}")
+            print(f"        {entry['models']} LoRA(s), {human(entry['bytes'])}"
+                  + ("" if entry["ready"] else "  (not installed yet)"))
+        print(f"     {len(options) + 1}. Enter a different folder")
+        print()
+        answer = _ask(f"   Which one? [1-{len(options) + 1}, default 1] ", "1")
+        try:
+            index = int(answer)
+        except ValueError:
+            index = 1
+        if 1 <= index <= len(options):
+            layout = forge.use_webui(options[index - 1]["dir"])
+
+    while layout is None:
+        raw = _ask("   Folder your WebUI is installed in (has webui-user.bat): ")
+        raw = raw.strip('"').strip("'")
+        if not raw:
+            print("   A folder is required. Ctrl+C to quit.")
+            continue
+        try:
+            layout = forge.use_webui(raw)
+        except forge.ForgeError as exc:
+            print(f"   {exc}")
+
+    print()
+    print(f"   {layout['kind']} at {layout['dir']}")
+    print(f"     LoRAs       : {layout['lora_dir']}")
+    print(f"     Checkpoints : {', '.join(layout['checkpoint_dirs'])}")
+    print(f"     Pictures    : {layout['outputs']['txt2img']}")
+    print(f"     Address     : http://127.0.0.1:{layout['port']}")
+    if not layout["ready"]:
+        print("     Not installed yet: run its webui-user.bat once to finish,")
+        print("     then Atlas can start it for you.")
+    return Path(layout["lora_dir"])
+
+
+def _choose_lora_folder() -> Path:
+    """Gallery only: find (or ask for) a LoRA folder."""
     print("   Looking for your LoRA folder...", end="", flush=True)
     options = discover()
     print(f" found {len(options)}." if options else " none found.")
@@ -204,7 +333,12 @@ def run_wizard() -> int:
             continue
         chosen = candidate
 
-    config.set_many({"library_root": str(chosen)})
+    config.set_many({"library_root": str(chosen), "mode": "gallery", "forge_autostart": False})
+    return chosen
+
+
+def _finish_setup(chosen: Path) -> None:
+    """API keys and the first scan, the same for both kinds of setup."""
     print(f"\n   Library:  {chosen}")
     print(f"   Database: {config.db_path()}")
     print()
@@ -267,4 +401,3 @@ def run_wizard() -> int:
     print("   Setup complete. Starting the app...")
     print("  " + "─" * 58)
     print()
-    return 0

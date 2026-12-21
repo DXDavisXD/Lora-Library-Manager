@@ -33,7 +33,7 @@ from http.cookies import SimpleCookie
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import api, config, db, events, query, tasks, thumbnails
+from . import api, config, db, events, forge, genindex, lifecycle, query, tasks, thumbnails
 from .jobs import QUEUE
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -122,10 +122,13 @@ class AtlasHandler(BaseHTTPRequestHandler):
                 self._serve_events(params)
             elif head == "media":
                 self._serve_media(raw_segments[1:], params, head_only)
+            elif head == "gen":
+                self._serve_generated(raw_segments[1:], params, head_only)
             elif head == "static":
                 self._serve_static("/".join(raw_segments[1:]), head_only)
             elif head == "health":
-                self._send_json(HTTPStatus.OK, {"ok": True, "version": config.VERSION})
+                self._send_json(HTTPStatus.OK, {"ok": True, "version": config.VERSION,
+                                                "open_pages": events.BROKER.subscriber_count})
             else:
                 # Any other path is a client-side route; serve the shell.
                 self._serve_app(params, head_only)
@@ -263,6 +266,8 @@ class AtlasHandler(BaseHTTPRequestHandler):
         try:
             # Seed the connection so a reload paints live state immediately.
             events.BROKER.publish("hello", {"jobs": QUEUE.state()})
+            if forge.LAST_STATUS:
+                events.BROKER.publish("forge", forge.LAST_STATUS)
             for frame in events.sse_stream(subscription):
                 self.wfile.write(frame)
                 self.wfile.flush()
@@ -308,6 +313,18 @@ class AtlasHandler(BaseHTTPRequestHandler):
         self._send_bytes(200, data, ctype, cache="no-cache",
                          extra={"ETag": etag}, head_only=head_only)
 
+    def _serve_generated(self, segments: list[str], params: dict, head_only: bool) -> None:
+        """Serve a picture from the generation folder, thumbnailed unless ?full=1."""
+        if not self._authorised(params):
+            self._send_bytes(401, b"unauthorised", "text/plain; charset=utf-8")
+            return
+        try:
+            root = forge.output_dir()
+        except (forge.ForgeError, config.ConfigError, OSError):
+            self._send_bytes(404, b"no generation folder", "text/plain; charset=utf-8")
+            return
+        self._serve_file(root, segments, params, head_only)
+
     def _serve_media(self, segments: list[str], params: dict, head_only: bool) -> None:
         """Serve a preview image from the library, thumbnailed by default.
 
@@ -323,6 +340,9 @@ class AtlasHandler(BaseHTTPRequestHandler):
             self._send_bytes(404, b"no library", "text/plain; charset=utf-8")
             return
 
+        self._serve_file(root, segments, params, head_only)
+
+    def _serve_file(self, root: Path, segments: list[str], params: dict, head_only: bool) -> None:
         source = _safe_join(root, "/".join(segments))
         if source is None or not source.is_file():
             self._send_bytes(404, b"not found", "text/plain; charset=utf-8")
@@ -390,6 +410,30 @@ def _int_or_none(value) -> int | None:
         return None
 
 
+def _busy() -> str:
+    """What would be lost by quitting now, or '' if nothing."""
+    running = QUEUE.state().get("running")
+    if running:
+        return running.get("label") or running.get("kind") or "a job"
+    if forge.state().get("running"):
+        return "a generation"
+    return ""
+
+
+def _watch_browser(httpd) -> None:
+    told = ""
+    while True:
+        time.sleep(1.0)
+        busy = _busy()
+        if lifecycle.WATCH.should_exit(events.BROKER.subscriber_count, bool(busy)):
+            print("\nEvery Atlas tab is closed - shutting down.")
+            httpd.shutdown()               # serve_forever returns; serve()'s finally cleans up
+            return
+        if busy and busy != told and lifecycle.WATCH.empty_since is not None:
+            print(f"  Browser closed; finishing {busy} before shutting down.")
+        told = busy if lifecycle.WATCH.empty_since is not None else ""
+
+
 class AtlasServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = False        # surface a port clash instead of masking it
@@ -409,7 +453,8 @@ def find_port(preferred: int, attempts: int = 40) -> int:
         return probe.getsockname()[1]
 
 
-def serve(port: int | None = None, open_browser: bool | None = None) -> None:
+def serve(port: int | None = None, open_browser: bool | None = None,
+          start_forge: bool = True, keep_running: bool = False) -> None:
     port = int(port or config.get("port") or 8077)
     port = find_port(port)
 
@@ -439,11 +484,47 @@ def serve(port: int | None = None, open_browser: bool | None = None) -> None:
     if config.get("auto_scan_on_start"):
         tasks.submit("quick-refresh")
 
+    # Gallery-only set-ups never touch a WebUI: no starting it, no polling it.
+    webui_mode = forge.app_mode() == "webui"
+    start_forge = start_forge and webui_mode
+    print(f"  Mode    : {'gallery + image generation' if webui_mode else 'LoRA gallery only'}")
+    if start_forge:
+        forge.mark_autostart_pending()
+    forge_watch_stop = threading.Event()
+    if webui_mode:
+        # One thread keeps every page's Forge indicator current (see forge.monitor).
+        threading.Thread(target=forge.monitor, args=(forge_watch_stop,), daemon=True,
+                         name="forge-monitor").start()
+        # Which LoRAs your pictures used: read once, then only new pictures.
+        threading.Thread(target=genindex.watch, args=(forge_watch_stop,), daemon=True,
+                         name="picture-index").start()
+
+    if start_forge:
+        # Off the main thread: checking whether Forge is already up can take a
+        # couple of seconds, and the page should be usable at once.
+        def _start_forge() -> None:
+            outcome = forge.autostart()
+            if outcome == "starting":
+                print("  Forge   : starting in the background (API only). "
+                      "The first load takes a minute or two.")
+            elif outcome == "already running":
+                print(f"  Forge   : already running at {forge.base_url()}")
+            elif outcome != "off":
+                print(f"  Forge   : not started ({outcome})")
+        threading.Thread(target=_start_forge, daemon=True, name="forge-autostart").start()
+
+    if config.get("exit_with_browser") and not keep_running:
+        threading.Thread(target=_watch_browser, args=(httpd,), daemon=True,
+                         name="browser-watch").start()
+        print("  Closing every Atlas tab quits Atlas (and the Forge it started).")
+
     try:
         httpd.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:
         print("\nShutting down...")
     finally:
+        forge_watch_stop.set()
+        forge.shutdown()
         QUEUE.stop()
         events.BROKER.close()
         httpd.server_close()

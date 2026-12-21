@@ -161,6 +161,20 @@ CREATE TABLE IF NOT EXISTS job (
 CREATE INDEX IF NOT EXISTS ix_job_status  ON job(status);
 CREATE INDEX IF NOT EXISTS ix_job_created ON job(created_at DESC);
 
+-- Your generated pictures (Forge's outputs folder) and the LoRA names each
+-- one's settings mention. Kept by genindex; matched to model_file.stem.
+CREATE TABLE IF NOT EXISTS gen_image (
+    path  TEXT PRIMARY KEY,
+    mtime REAL    NOT NULL,
+    size  INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS gen_image_lora (
+    path TEXT NOT NULL REFERENCES gen_image(path) ON DELETE CASCADE,
+    name TEXT NOT NULL COLLATE NOCASE,
+    PRIMARY KEY (path, name)
+);
+CREATE INDEX IF NOT EXISTS ix_gen_lora_name ON gen_image_lora(name);
+
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT

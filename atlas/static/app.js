@@ -12,6 +12,11 @@
  * so scrolling back never refetches.
  */
 
+import {
+  initGenerate, activateGenerate, onGenerateEvent, onForgeEvent, addLora, applyParsed,
+  reuseSeed, useAsInput, showInFolder, setCover,
+} from './generate.js';
+
 const CARD_W = 224, CARD_H = 396, GAP = 16, OVERSCAN_ROWS = 3;
 
 const $ = (id) => document.getElementById(id);
@@ -355,6 +360,11 @@ function buildCard(item, index) {
     pt.title = `${item.personal_triggers.length} personal trigger(s)`;
     marks.append(pt);
   }
+  if (item.image_count) {
+    const g = el('span', 'mark mark-pics', `🖼 ${item.image_count}`);
+    g.title = `${item.image_count} of your picture${item.image_count > 1 ? 's' : ''} used this LoRA`;
+    marks.append(g);
+  }
   if (item.meta_state !== 'complete') {
     const w = el('span', 'mark mark-warn', item.meta_state === 'missing' ? 'no meta' : 'partial');
     marks.append(w);
@@ -652,39 +662,553 @@ function tintDetailFromImage(img) {
  *  a second monitor it opens somewhere you were not looking. This is one
  *  element, created on demand and reused, so it costs nothing until used.
  */
-function openLightbox(src) {
-  let box = $('lightbox');
-  if (!box) {
-    box = el('div', 'lightbox');
-    box.id = 'lightbox';
-    const img = el('img');
-    img.alt = '';
-    img.id = 'lightbox-img';
-    const close = el('button', 'lightbox-close', '✕');
-    close.type = 'button';
-    close.setAttribute('aria-label', 'Close image');
-    box.append(img, close);
-    // Clicking the backdrop closes; clicking the picture itself does not, so a
-    // mis-aimed click while looking at detail does not throw you out.
-    box.onclick = (event) => { if (event.target !== img) hideLightbox(); };
-    document.body.append(box);
+const genUrl = (rel, full) =>
+  `/gen/${rel.split('/').map(encodeURIComponent).join('/')}${full ? '?full=1' : ''}`;
+
+/** Every picture made with this LoRA, fetched once per open panel. The strip
+ *  shows the newest few in the same order, so a strip index is a list index. */
+async function allPictures(model) {
+  if (!model._pictures) {
+    try {
+      const res = await apiGet(`/api/models/${model.id}/pictures?limit=1000`);
+      model._pictures = res.images;
+    } catch {
+      // Still usable without the full list: step through the ones shown.
+      return model.images || [];
+    }
   }
-  $('lightbox-img').src = src;
+  return model._pictures;
+}
+
+async function viewPictures(model, index) {
+  try {
+    const pics = await allPictures(model);
+    openViewer(pics.map((pic) => ({ src: genUrl(pic.path, true), path: pic.path })), index, model);
+  } catch (err) { toast(err.message, 'error'); }
+}
+
+/** Pictures you generated with this LoRA, newest first, from Forge's outputs.
+ *  Thumbnails come from /gen/ (served small); a click opens the viewer. */
+function yourPictures(model) {
+  const ROW = 5;
+  const strip = el('div', 'dm-pics');
+  const more = model.image_count > ROW;
+  model.images.slice(0, more ? ROW - 1 : ROW).forEach((pic, i) => {
+    const thumb = el('button', 'dm-thumb dm-pic');
+    thumb.type = 'button';
+    thumb.title = pic.path.split('/').pop();
+    const ti = el('img');
+    ti.alt = '';
+    ti.loading = 'lazy';
+    ti.src = genUrl(pic.path, false);
+    thumb.append(ti);
+    thumb.onclick = () => viewPictures(model, i);
+    strip.append(thumb);
+  });
+  if (more) {
+    // The last place in the row opens the grid of every picture.
+    const all = el('button', 'dm-thumb dm-pic dm-pics-all');
+    all.type = 'button';
+    all.title = `Show all ${model.image_count} pictures`;
+    if (model.images[ROW - 1]) {
+      const bg = el('img');
+      bg.alt = '';
+      bg.loading = 'lazy';
+      bg.src = genUrl(model.images[ROW - 1].path, false);
+      all.append(bg);
+    }
+    all.append(el('span', 'dm-pics-all-label', `Show all\n${model.image_count}`));
+    all.onclick = () => openPictureGrid(model);
+    strip.append(all);
+  }
+  return [sectionTitle(`Your pictures (${model.image_count})`), strip];
+}
+
+/* --- every picture of one LoRA, as a grid over the detail panel --- */
+
+function openPictureGrid(model) {
+  openGrid(`Your pictures with ${model.name} (${model.image_count})`,
+    () => allPictures(model), (pics, i) => viewPictures(model, i));
+}
+
+/** A full-screen grid of pictures from the outputs folder. ``load`` returns
+ *  them (``{path}`` each); ``pick(pics, index)`` runs when one is clicked. */
+async function openGrid(titleText, load, pick) {
+  let grid = $('pic-grid');
+  if (!grid) {
+    grid = el('div', 'pic-grid');
+    grid.id = 'pic-grid';
+    grid.setAttribute('role', 'dialog');
+    grid.setAttribute('aria-modal', 'true');
+    const head = el('div', 'pic-grid-head');
+    const title = el('h2', 'pic-grid-title');
+    title.id = 'pic-grid-title';
+    const close = el('button', 'lightbox-close pic-grid-close', '✕');
+    close.type = 'button';
+    close.setAttribute('aria-label', 'Close');
+    close.onclick = hidePictureGrid;
+    head.append(title, close);
+    const body = el('div', 'pic-grid-body');
+    body.id = 'pic-grid-body';
+    grid.append(head, body);
+    grid.onclick = (event) => { if (event.target === grid) hidePictureGrid(); };
+    document.body.append(grid);
+  }
+  $('pic-grid-title').textContent = titleText;
+  const body = $('pic-grid-body');
+  body.replaceChildren(el('p', 'muted', 'Loading…'));
+  grid.hidden = false;
+  document.addEventListener('keydown', pictureGridKeys, true);
+  try {
+    const pics = await load();
+    body.replaceChildren(...pics.map((pic, i) => {
+      const cell = el('button', 'pic-grid-cell');
+      cell.type = 'button';
+      cell.title = pic.path.split('/').pop();
+      const img = el('img');
+      img.alt = '';
+      img.loading = 'lazy';
+      img.decoding = 'async';
+      img.src = genUrl(pic.path, false);
+      cell.append(img);
+      cell.onclick = () => pick(pics, i);
+      return cell;
+    }));
+  } catch (err) {
+    body.replaceChildren(el('p', 'muted', `Could not load: ${err.message}`));
+  }
+}
+
+function hidePictureGrid() {
+  const grid = $('pic-grid');
+  if (grid) grid.hidden = true;
+  document.removeEventListener('keydown', pictureGridKeys, true);
+}
+
+/** Escape closes the grid, but not while the viewer is open on top of it. */
+function pictureGridKeys(event) {
+  if (event.key !== 'Escape' || viewer.open) return;
+  event.stopPropagation();
+  hidePictureGrid();
+}
+
+/* --- full-size viewer: previous / next, zoom and pan, make cover ---
+ *
+ *  One element, created on demand and reused, so it costs nothing until used.
+ *  Zoom is a CSS transform on the picture (wheel zooms around the pointer,
+ *  drag pans, double-click toggles), so nothing is downloaded again. */
+const viewer = { items: [], index: 0, model: null, open: false, scale: 1, x: 0, y: 0 };
+
+function openLightbox(src) {
+  openViewer([{ src }], 0, null);
+}
+
+/** ``options.info`` opens (or closes) the PNG Info panel along with it;
+ *  left out, the panel stays as you last had it. */
+function openViewer(items, index, model, options = {}) {
+  const box = $('lightbox') || buildViewer();
+  Object.assign(viewer, { items, model, open: true });
+  if (options.info !== undefined) viewer.infoOpen = !!options.info;
   box.hidden = false;
+  box.classList.toggle('single', items.length < 2);
+  showViewerItem(index);
   document.addEventListener('keydown', lightboxKeys, true);
+}
+
+function buildViewer() {
+  const box = el('div', 'lightbox');
+  box.id = 'lightbox';
+  const stage = el('div', 'lb-stage');
+  const img = el('img');
+  img.alt = '';
+  img.id = 'lightbox-img';
+  img.draggable = false;
+  stage.append(img);
+
+  const button = (cls, label, text, onclick) => {
+    const b = el('button', cls, text);
+    b.type = 'button';
+    b.setAttribute('aria-label', label);
+    b.title = label;
+    b.onclick = (event) => { event.stopPropagation(); onclick(); };
+    return b;
+  };
+  const prev = button('lb-nav lb-prev', 'Previous (←)', '‹', () => stepViewer(-1));
+  const next = button('lb-nav lb-next', 'Next (→)', '›', () => stepViewer(1));
+  const close = button('lightbox-close', 'Close (Esc)', '✕', hideLightbox);
+
+  const bar = el('div', 'lb-bar');
+  const count = el('span', 'lb-count');
+  count.id = 'lb-count';
+  const zoomOut = button('lb-btn', 'Zoom out (−)', '−', () => zoomViewer(1 / 1.4));
+  const zoomLevel = button('lb-btn lb-zoom', 'Fit to screen (0)', '100%', resetZoom);
+  zoomLevel.id = 'lb-zoom';
+  const zoomIn = button('lb-btn', 'Zoom in (+)', '+', () => zoomViewer(1.4));
+  const cover = button('lb-btn lb-cover', 'Use this picture as the LoRA’s cover', 'Make cover', makeCover);
+  cover.id = 'lb-cover';
+  const reuse = button('lb-btn lb-gen', 'Load this picture’s settings into Generate', 'Reuse settings', reuseSettings);
+  const seed = button('lb-btn lb-gen', 'Put this picture’s seed into Generate', 'Reuse seed', reuseSeedHere);
+  const input = button('lb-btn lb-gen', 'Use this picture as the img2img input', 'Use as input', () => {
+    const item = viewer.items[viewer.index];
+    leaveForGenerate();
+    useAsInput(item.path);
+  });
+  const sendTo = (tool) => () => {
+    const item = viewer.items[viewer.index];
+    leaveForGenerate();
+    useAsInput(item.path, tool);
+  };
+  const inpaint = button('lb-btn lb-gen', 'Paint over part of this picture and redraw it', 'Inpaint', sendTo('inpaint'));
+  const upscale = button('lb-btn lb-gen', 'Make this picture bigger with an upscaler', 'Upscale', sendTo('upscale'));
+  const full = button('lb-btn lb-gen', 'Open the original in a new tab', 'Full size',
+    () => window.open(viewer.items[viewer.index].src, '_blank', 'noopener'));
+  const folder = button('lb-btn lb-gen', 'Show it in Explorer', 'Show in folder',
+    () => showInFolder(viewer.items[viewer.index].path));
+  const info = button('lb-btn lb-gen', 'Show the settings saved in this picture (I)', 'PNG Info', toggleInfo);
+  info.id = 'lb-info-btn';
+  const sep = el('span', 'lb-sep');
+  bar.append(count, zoomOut, zoomLevel, zoomIn, sep, reuse, seed, input, inpaint, upscale, full, folder, info, cover);
+
+  // Filmstrip, as in a phone gallery: every picture as a small thumbnail,
+  // the current one wider (its real shape) and kept in the middle.
+  const strip = el('div', 'lb-strip');
+  strip.id = 'lb-strip';
+  strip.onclick = (event) => {
+    event.stopPropagation();
+    const cell = event.target.closest('.lb-film');
+    if (cell) showViewerItem(Number(cell.dataset.i));
+  };
+  // A mouse wheel scrolls the strip sideways instead of zooming the picture.
+  strip.addEventListener('wheel', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    strip.scrollLeft += event.deltaY + event.deltaX;
+  }, { passive: false });
+
+  const panel = el('aside', 'lb-info');
+  panel.id = 'lb-info';
+  panel.hidden = true;
+  panel.onclick = (event) => event.stopPropagation();
+  bar.onclick = (event) => event.stopPropagation();
+
+  // Strip and bar stack in one bottom area; the picture is given whatever
+  // height that takes (the bar wraps to two rows in a narrow window).
+  const bottom = el('div', 'lb-bottom');
+  bottom.id = 'lb-bottom';
+  bottom.append(strip, bar);
+  box.append(stage, prev, next, close, bottom, panel);
+  if (typeof ResizeObserver === 'function') {
+    new ResizeObserver(() => {
+      box.style.paddingBottom = `${bottom.offsetHeight + 28}px`;
+    }).observe(bottom);
+  }
+  // Clicking the backdrop closes; clicking the picture itself does not, so a
+  // mis-aimed click while looking at detail does not throw you out.
+  box.onclick = (event) => { if (event.target === box || event.target === stage) hideLightbox(); };
+
+  stage.addEventListener('wheel', (event) => {
+    event.preventDefault();
+    zoomViewer(event.deltaY < 0 ? 1.2 : 1 / 1.2, event.clientX, event.clientY);
+  }, { passive: false });
+  img.addEventListener('dblclick', (event) => {
+    if (viewer.scale > 1) resetZoom();
+    else zoomViewer(2.5, event.clientX, event.clientY);
+  });
+  let drag = null;
+  img.addEventListener('pointerdown', (event) => {
+    if (viewer.scale <= 1) return;
+    drag = { x: event.clientX - viewer.x, y: event.clientY - viewer.y };
+    img.setPointerCapture(event.pointerId);
+    img.classList.add('dragging');
+  });
+  img.addEventListener('pointermove', (event) => {
+    if (!drag) return;
+    viewer.x = event.clientX - drag.x;
+    viewer.y = event.clientY - drag.y;
+    applyZoom();
+  });
+  const endDrag = () => { drag = null; img.classList.remove('dragging'); };
+  img.addEventListener('pointerup', endDrag);
+  img.addEventListener('pointercancel', endDrag);
+
+  document.body.append(box);
+  return box;
+}
+
+function showViewerItem(index) {
+  const n = viewer.items.length;
+  viewer.index = ((index % n) + n) % n;
+  const item = viewer.items[viewer.index];
+  resetZoom();
+  $('lightbox-img').src = item.src;
+  $('lb-count').textContent = n > 1 ? `${viewer.index + 1} / ${n}` : '';
+  paintFilmstrip();
+  const cover = $('lb-cover');
+  cover.hidden = !(viewer.model && item.path);
+  cover.disabled = false;
+  cover.textContent = 'Make cover';
+  // Reuse / PNG Info need a picture from the outputs folder.
+  $('lightbox').classList.toggle('has-info', !!item.path);
+  paintInfoState();
+  // Warm the neighbours so stepping through feels instant.
+  if (n > 1) {
+    [1, -1].forEach((d) => { new Image().src = viewer.items[(viewer.index + d + n) % n].src; });
+  }
+}
+
+/** Build the strip once per list; after that a step only moves the marker. */
+function paintFilmstrip() {
+  const strip = $('lb-strip');
+  const n = viewer.items.length;
+  if (strip._items !== viewer.items) {
+    strip._items = viewer.items;
+    strip.replaceChildren();
+    if (n > 1) {
+      // Small cached thumbnails, loaded only as they scroll into the strip.
+      const thumbOf = (it) => (it.path ? genUrl(it.path, false) : it.src);
+      const frag = document.createDocumentFragment();
+      viewer.items.forEach((it, i) => {
+        const cell = el('button', 'lb-film');
+        cell.type = 'button';
+        cell.dataset.i = i;
+        cell.setAttribute('aria-label', `Picture ${i + 1}`);
+        const img = el('img');
+        img.alt = '';
+        img.loading = 'lazy';
+        img.decoding = 'async';
+        img.src = thumbOf(it);
+        cell.append(img);
+        frag.append(cell);
+      });
+      strip.append(frag);
+    }
+  }
+  if (n < 2) return;
+  const old = strip.querySelector('.lb-film.on');
+  if (old) old.classList.remove('on');
+  const cell = strip.children[viewer.index];
+  cell.classList.add('on');
+  // Centre it once its width has settled (the current one is wider).
+  const centre = (smooth) => strip.scrollTo({
+    left: cell.offsetLeft + cell.offsetWidth / 2 - strip.clientWidth / 2,
+    behavior: smooth ? 'smooth' : 'auto',
+  });
+  centre(!!old);
+  setTimeout(() => centre(true), 200);
+}
+
+function stepViewer(delta) {
+  if (viewer.items.length > 1) showViewerItem(viewer.index + delta);
+}
+
+function zoomViewer(factor, cx, cy) {
+  const img = $('lightbox-img');
+  const next = Math.min(8, Math.max(1, viewer.scale * factor));
+  if (next === viewer.scale) return;
+  if (next === 1) { resetZoom(); return; }
+  // Keep the point under the pointer (or the centre) where it is.
+  const rect = img.getBoundingClientRect();
+  const midX = rect.left + rect.width / 2;
+  const midY = rect.top + rect.height / 2;
+  const ratio = next / viewer.scale;
+  viewer.x -= ((cx ?? midX) - midX) * (ratio - 1);
+  viewer.y -= ((cy ?? midY) - midY) * (ratio - 1);
+  viewer.scale = next;
+  applyZoom();
+}
+
+function resetZoom() {
+  Object.assign(viewer, { scale: 1, x: 0, y: 0 });
+  applyZoom();
+}
+
+function applyZoom() {
+  const img = $('lightbox-img');
+  if (!img) return;
+  img.style.transform = viewer.scale === 1 ? ''
+    : `translate(${viewer.x}px, ${viewer.y}px) scale(${viewer.scale})`;
+  img.classList.toggle('zoomed', viewer.scale > 1);
+  $('lb-zoom').textContent = `${Math.round(viewer.scale * 100)}%`;
+}
+
+async function makeCover() {
+  const item = viewer.items[viewer.index];
+  const model = viewer.model;
+  if (!model || !item.path) return;
+  const cover = $('lb-cover');
+  cover.disabled = true;
+  try {
+    const res = await apiPost(`/api/models/${model.id}/cover`, { path: item.path });
+    cover.textContent = 'Cover set ✓';
+    toast(`New cover set for ${model.name}. The old preview is kept.`, 'ok');
+    if (res.model) {
+      invalidateItem(model.id, (card) => Object.assign(card, res.model));
+      paletteCache.delete(model.id);
+      if (state.detailId === model.id && !$('detail-modal').hidden) {
+        res.model._pictures = model._pictures;
+        viewer.model = res.model;
+        renderDetail(res.model);
+      }
+    }
+  } catch (err) {
+    cover.disabled = false;
+    toast(err.message, 'error');
+  }
+}
+
+/* --- a picture's saved settings, read on demand ---
+ *
+ *  Nothing is fetched until you ask: one small request per picture (the
+ *  server reads only the PNG header), kept for the rest of the visit. */
+const infoCache = new Map();
+
+async function pictureInfo(path) {
+  if (!infoCache.has(path)) {
+    infoCache.set(path, apiPost('/api/pnginfo', { path }).catch((err) => {
+      infoCache.delete(path);
+      throw err;
+    }));
+  }
+  return infoCache.get(path);
+}
+
+function toggleInfo() {
+  const item = viewer.items[viewer.index];
+  if (!item || !item.path) return;
+  viewer.infoOpen = !viewer.infoOpen;
+  paintInfoState();
+}
+
+/** Show the panel only when it is wanted and this picture has settings to read
+ *  (a LoRA's downloaded preview does not). */
+function paintInfoState() {
+  const item = viewer.items[viewer.index];
+  const show = !!(viewer.infoOpen && item && item.path);
+  $('lb-info').hidden = !show;
+  $('lightbox').classList.toggle('info-open', show);
+  $('lb-info-btn').classList.toggle('on', show);
+  if (show) paintInfo(item.path);
+}
+
+async function paintInfo(path) {
+  const panel = $('lb-info');
+  panel.replaceChildren(el('p', 'muted small', 'Reading…'));
+  let info;
+  try {
+    info = await pictureInfo(path);
+  } catch (err) {
+    panel.replaceChildren(el('p', 'muted small', err.message));
+    return;
+  }
+  if (viewer.items[viewer.index].path !== path) return;   // stepped on meanwhile
+  if (!info.parsed) {
+    panel.replaceChildren(el('p', 'muted small', 'No generation settings are saved in this picture.'));
+    return;
+  }
+  const { parsed } = info;
+  const block = (title, text) => {
+    const wrap = el('section', 'lb-info-block');
+    const head = el('div', 'lb-info-head');
+    head.append(el('h4', null, title));
+    const copy = el('button', 'lb-info-copy', 'Copy');
+    copy.type = 'button';
+    copy.onclick = () => copyText(text, title.toLowerCase());
+    head.append(copy);
+    wrap.append(head, el('p', 'lb-info-text', text));
+    return wrap;
+  };
+  const parts = [block('Prompt', parsed.prompt)];
+  if (parsed.negative_prompt) parts.push(block('Negative prompt', parsed.negative_prompt));
+  if (info.loras.length) {
+    const wrap = el('section', 'lb-info-block');
+    wrap.append(el('h4', null, 'LoRAs'));
+    info.loras.forEach((lora) => {
+      const row = el('div', 'lb-info-lora');
+      row.append(el('span', null,
+        `${lora.model ? lora.model.name : lora.name} · ${lora.weight}${lora.model ? '' : ' · not in library'}`));
+      if (lora.model) {
+        const cover = el('button', 'lb-info-copy', 'Set as cover');
+        cover.type = 'button';
+        cover.title = `Use this picture as the cover of ${lora.model.name}`;
+        cover.onclick = async () => {
+          cover.disabled = true;
+          await setCover(lora.model, path);
+          cover.textContent = 'Cover set ✓';
+        };
+        row.append(cover);
+      }
+      wrap.append(row);
+    });
+    parts.push(wrap);
+  }
+  const table = el('dl', 'lb-info-params');
+  Object.entries(parsed.params).forEach(([key, value]) => {
+    table.append(el('dt', null, key), el('dd', null, String(value)));
+  });
+  const settings = el('section', 'lb-info-block');
+  settings.append(el('h4', null, 'Settings'), table);
+  parts.push(settings);
+  panel.replaceChildren(...parts);
+}
+
+/** Close the viewer, grid and panel and go to Generate. */
+function leaveForGenerate() {
+  hideLightbox();
+  hidePictureGrid();
+  closeDetail();
+  showView('generate');
+}
+
+async function reuseSeedHere() {
+  const item = viewer.items[viewer.index];
+  try {
+    const info = await pictureInfo(item.path);
+    const seed = info.parsed && info.parsed.params.Seed;
+    if (!seed) { toast('No seed is saved in this picture', 'error'); return; }
+    leaveForGenerate();
+    reuseSeed(seed);
+    toast(`Seed ${seed} loaded`, 'ok');
+  } catch (err) { toast(err.message, 'error'); }
+}
+
+async function reuseSettings() {
+  const item = viewer.items[viewer.index];
+  if (!item || !item.path) return;
+  try {
+    const info = await pictureInfo(item.path);
+    if (!info.parsed) { toast('No generation settings are saved in this picture', 'error'); return; }
+    applyParsed(info);
+    leaveForGenerate();
+    toast('Settings loaded into Generate', 'ok');
+  } catch (err) { toast(err.message, 'error'); }
 }
 
 function hideLightbox() {
   const box = $('lightbox');
   if (box) box.hidden = true;
+  viewer.open = false;
   document.removeEventListener('keydown', lightboxKeys, true);
 }
 
-/** Escape closes the image without also closing the detail panel underneath. */
+/** Keys while the viewer is open. Escape closes the picture without also
+ *  closing the panel or grid underneath. */
 function lightboxKeys(event) {
-  if (event.key !== 'Escape') return;
+  const keys = {
+    Escape: hideLightbox,
+    ArrowLeft: () => stepViewer(-1),
+    ArrowRight: () => stepViewer(1),
+    '+': () => zoomViewer(1.4),
+    '=': () => zoomViewer(1.4),
+    '-': () => zoomViewer(1 / 1.4),
+    0: resetZoom,
+    i: toggleInfo,
+    I: toggleInfo,
+  };
+  const action = keys[event.key];
+  if (!action) return;
+  event.preventDefault();
   event.stopPropagation();
-  hideLightbox();
+  action();
 }
 
 /* --- left column: identity, image, actions --- */
@@ -763,6 +1287,8 @@ function detailLeft(model) {
     parts.push(media);
   }
 
+  if (model.image_count) parts.push(...yourPictures(model));
+
   // Details sit under the image (using the space the poster leaves) so the
   // middle column can give the description real room.
   parts.push(sectionTitle('Details'));
@@ -834,6 +1360,16 @@ function detailActions(model) {
   copyTag.type = 'button';
   copyTag.onclick = () => copyText(`<lora:${model.filename.replace(/\.[^.]+$/, '')}:${weight}>`, 'LoRA tag');
   actions.append(copyTag);
+
+  const make = el('button', 'btn block gen-only', 'Generate with this');
+  make.type = 'button';
+  make.title = 'Add this LoRA to the Generate page';
+  make.onclick = () => {
+    addLora(model);
+    closeDetail();
+    showView('generate');
+  };
+  actions.append(make);
 
   const trigs = [...(model.trained_words || []), ...(model.personal_triggers || [])];
   if (trigs.length) {
@@ -1323,6 +1859,11 @@ function invalidateItem(id, mutate) {
 
 function connectEvents() {
   const source = new EventSource('/events');
+  // Tell the server this page is going away, so that closing the last tab
+  // quits Atlas (and Forge) within seconds. A reload sends this too and simply
+  // reconnects inside the server's grace period. sendBeacon is the one request
+  // a closing page is allowed to finish.
+  window.addEventListener('pagehide', () => navigator.sendBeacon('/api/bye'));
 
   source.addEventListener('open', () => setStatus('idle', 'Connected'));
   source.addEventListener('error', () => setStatus('err', 'Reconnecting…'));
@@ -1337,6 +1878,8 @@ function connectEvents() {
   source.addEventListener('settings', () => refreshManage());
   source.addEventListener('collections', () => refreshFacets());
   source.addEventListener('model', () => { /* card already updated optimistically */ });
+  source.addEventListener('generate', (event) => onGenerateEvent(JSON.parse(event.data)));
+  source.addEventListener('forge', (event) => onForgeEvent(JSON.parse(event.data)));
   source.addEventListener('close', () => source.close());
 }
 
@@ -1965,7 +2508,9 @@ function renderSettings(settings) {
   });
 
   [['dry_run', 'Dry run (no writes)'], ['auto_scan_on_start', 'Scan on start'],
-   ['open_browser', 'Open browser on launch']].forEach(([key, label]) => {
+   ['open_browser', 'Open browser on launch'],
+   ['forge_autostart', 'Start Forge with Atlas'],
+   ['exit_with_browser', 'Quit when every tab is closed']].forEach(([key, label]) => {
     const wrap = el('div', 'setting');
     const checkbox = el('input');
     checkbox.type = 'checkbox';
@@ -1980,7 +2525,68 @@ function renderSettings(settings) {
     nodes.push(wrap);
   });
 
+  nodes.push(modeSetting());
   $('settings-grid').replaceChildren(...nodes);
+}
+
+/** Gallery only, or gallery + generation through a WebUI. Switching to the
+ *  latter takes a WebUI folder; its LoRA folder becomes the library. */
+function modeSetting() {
+  const mode = document.body.dataset.mode || 'webui';
+  const wrap = el('div', 'setting setting-wide');
+  wrap.append(el('label', null, 'How Atlas is used'));
+  const row = el('div', 'row');
+  const pick = el('select');
+  [['webui', 'Gallery + image generation'], ['gallery', 'LoRA gallery only']].forEach(([v, t]) => {
+    const o = el('option', null, t);
+    o.value = v;
+    o.selected = v === mode;
+    pick.append(o);
+  });
+  const dir = el('input');
+  dir.type = 'text';
+  dir.placeholder = 'WebUI folder, e.g. E:\\SD\\forge-neo';
+  dir.setAttribute('list', 'webui-found');
+  const found = el('datalist');
+  found.id = 'webui-found';
+  const use = el('button', 'btn', 'Use this WebUI');
+  use.type = 'button';
+  const paint = () => {
+    const web = pick.value === 'webui';
+    dir.hidden = !web || mode === 'webui';
+    use.hidden = dir.hidden;
+  };
+  pick.onchange = async () => {
+    paint();
+    if (pick.value === 'gallery') {
+      try {
+        await apiPost('/api/settings', { mode: 'gallery' });
+        location.reload();
+      } catch (err) { toast(err.message, 'error'); }
+      return;
+    }
+    if (mode === 'webui') return;
+    try {
+      const res = await apiGet('/api/setup/webuis');
+      found.replaceChildren(...res.webuis.map((w) => {
+        const o = el('option');
+        o.value = w.dir;
+        o.label = `${w.kind}, ${w.models} LoRA(s)`;
+        return o;
+      }));
+      if (!dir.value && res.webuis.length) dir.value = res.webuis[0].dir;
+    } catch { /* typing the folder still works */ }
+  };
+  use.onclick = async () => {
+    try {
+      await apiPost('/api/setup/webui', { dir: dir.value.trim() });
+      location.reload();
+    } catch (err) { toast(err.message, 'error'); }
+  };
+  row.append(pick, dir, found, use);
+  wrap.append(row);
+  paint();
+  return wrap;
 }
 
 async function refreshManage() {
@@ -2081,18 +2687,27 @@ async function pickBackupFile() {
 
 /* ------------------------------------------------------------------ views */
 
+const VIEWS = ['gallery', 'generate', 'pnginfo', 'manage'];
+
 function showView(name) {
   state.view = name;
-  $('view-gallery').hidden = name !== 'gallery';
-  $('view-manage').hidden = name !== 'manage';
-  $('nav-gallery').setAttribute('aria-pressed', String(name === 'gallery'));
-  $('nav-manage').setAttribute('aria-pressed', String(name === 'manage'));
+  // The library filters (sidebar, search) mean nothing on Generate and PNG
+  // Info; CSS hides them off this attribute.
+  document.body.dataset.view = name;
+  VIEWS.forEach((view) => {
+    $(`view-${view}`).hidden = name !== view;
+    const nav = $(`nav-${view}`);
+    if (nav) nav.setAttribute('aria-pressed', String(name === view));
+  });
+  // PNG Info lives in the Generate menu.
+  $('nav-generate').setAttribute('aria-pressed', String(name === 'generate' || name === 'pnginfo'));
+  activateGenerate(name === 'generate');
   // The result bar exists only on the gallery, so the scroller's top inset
   // changes with the view.
   setChromeMetrics();
   if (name === 'manage') {
     refreshManage();
-  } else {
+  } else if (name === 'gallery') {
     // Returning to the gallery: the grid may have been laid out while hidden
     // (width 0 → 1 column) if the sidebar was toggled on another view. Rebuild
     // from scratch now that it's visible and has a real width.
@@ -2458,6 +3073,22 @@ function bindChrome() {
 
   $('scroller').addEventListener('scroll', scheduleRender, { passive: true });
 
+  // The page frame never scrolls: each view scrolls inside itself. But
+  // scrollIntoView, focus() and find-in-page scroll *every* ancestor, the
+  // overflow:hidden frame included, and then the top of the page is cut off
+  // with no scrollbar to bring it back. Snap the frame straight back.
+  const pin = (node) => node.addEventListener('scroll', () => {
+    if (node.scrollTop || node.scrollLeft) { node.scrollTop = 0; node.scrollLeft = 0; }
+  }, { passive: true });
+  window.addEventListener('scroll', () => {
+    if (window.scrollY || window.scrollX) window.scrollTo(0, 0);
+  }, { passive: true });
+  pin(document.body);
+  pin(document.querySelector('.layout'));
+  document.querySelectorAll('.layout > .content').forEach((view) => {
+    if (view.id !== 'view-gallery') pin(view);          // their inner panes scroll instead
+  });
+
   // A hidden tab does not run requestAnimationFrame at all. Without this the
   // pending flag would never clear and the grid would stay frozen even after
   // the tab came back — so re-arm and repaint on the way in.
@@ -2538,6 +3169,15 @@ async function init() {
   bindFilters();
   bindChrome();
   bindLibraryRoot();
+  document.body.dataset.view = 'gallery';
+  initGenerate({
+    el, apiGet, apiPost, toast, searchPicker, openDetail, showView, copyText, fmtDuration,
+    openViewer, openGrid,
+    currentView: () => state.view,
+    // A new cover from Generate: patch the cached card so the gallery shows it.
+    modelChanged: (model) => invalidateItem(model.id, (item) => Object.assign(item, model)),
+    defaultWeight: () => state.bootstrap && state.bootstrap.settings.default_weight,
+  });
   // Before the first fetch, so the opening page of results already honours
   // them — restoring afterwards would flash the unfiltered library first,
   // which for "Hide NSFW" is exactly the wrong half-second.
@@ -2546,6 +3186,8 @@ async function init() {
   try {
     const boot = await apiGet('/api/bootstrap');
     state.bootstrap = boot;
+    // Gallery only: no Generate tab and no Forge indicator.
+    document.body.dataset.mode = boot.mode || 'webui';
     if (boot.thumbnails === false) {
       // Easy to miss in the console, and it is the difference between ~20 KB
       // per card and several MB, so say it where the slowness is visible.

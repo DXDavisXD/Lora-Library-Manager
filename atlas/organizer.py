@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 
-from . import config, db, sidecar
+from . import config, db, genindex, sidecar
 from .jobs import JobHandle
 
 # Characters Windows forbids in a path component, plus control characters.
@@ -442,6 +442,7 @@ def apply_plan(conn, root: Path, plan: Plan, handle: JobHandle | None = None,
                                if Path(r).suffix.lower() in (".json", ".info")]),
                      move.file_id),
                 )
+                genindex.renamed(conn, source.stem, new_model.stem)
                 conn.execute("DELETE FROM preview WHERE file_id=?", (move.file_id,))
                 for i, rel in enumerate(
                         r for r in moved_rels[1:]
